@@ -247,7 +247,7 @@ class mverify(minqlxtended.Plugin):
         self.set_cvar_once("qlx_mverify_enable", "1")
         self.set_cvar_once("qlx_mverify_apiUrl", "")
         self.set_cvar_once("qlx_mverify_timeout", "5")
-        self.add_command("mverify", self.cmd_mverify, permission=2, usage="<match_id>")
+        self.add_command(["mverify", "mv"], self.cmd_mverify, permission=2, usage="<match_id>")
         # qlx_fragdexUrl / qlx_fragdexKey are deliberately NOT set_cvar_once here: fragdex.py
         # owns their defaults and duplicating them risks a load-order conflict. Read-only.
         self._fdx_cache = {}      # steam_id -> (expires_at, [linked steam_ids]); worker threads only

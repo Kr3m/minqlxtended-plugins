@@ -1,0 +1,1 @@
+/home/kevin/GitHub/fragq/app/plugins/minqlx/fragq.py
