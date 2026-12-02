@@ -81,6 +81,8 @@ else:
     STOP_ALL = minqlx.Return.STOP_ALL
     USAGE = minqlx.Return.USAGE
 
+VERSION = "1.0.0"
+
 
 class mymaps(minqlx.Plugin):
     def __init__(self):
