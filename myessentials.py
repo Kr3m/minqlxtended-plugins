@@ -37,6 +37,13 @@ from collections import deque
 
 DATETIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 TIME_FORMAT = "%H:%M:%S"
+DEFAULT_HOME_TEAM = "Red Team"  # !cointoss home team name until mverify publishes one
+COIN_CALLS = ("heads", "tails")
+
+
+def _text(value):
+    """Chat-safe text: the QL client treats % as a format code, so swap in a full-width ％."""
+    return str(value).replace("%", "％")
 
 # This code makes sure the required superclass is loaded automatically
 try:
@@ -52,7 +59,7 @@ except:
         minqlxtended.CHAT_CHANNEL.reply("^1iouonegirl abstract plugin download failed^7: {}".format(e))
         raise
 
-VERSION = "v0.11.1"
+VERSION = "1.0.0"
 
 class myessentials(iouonegirlPlugin):
     database = minqlxtended.database.Redis
@@ -492,10 +499,42 @@ class myessentials(iouonegirlPlugin):
 
         channel.reply("^3Random number is: ^5{}".format(n))
 
+    def _home_team_name(self):
+        """The home (red, team1) team's display name, chat-safe.
+
+        Source order: mverify's shared cvar qlx_mverify_redTeamName, then the loaded mverify
+        plugin's red_team_name attribute, then DEFAULT_HOME_TEAM ("Red Team") before any !mv.
+        """
+        name = (self.get_cvar("qlx_mverify_redTeamName", str, "") or "").strip()
+        if not name:
+            try:
+                plugin = (getattr(self, "plugins", None) or {}).get("mverify")
+            except Exception:  # noqa: BLE001 - plugin registry unavailable: use the default
+                plugin = None
+            name = (getattr(plugin, "red_team_name", "") or "").strip()
+        return _text(name or DEFAULT_HOME_TEAM)
+
     def cmd_cointoss(self, player, msg, channel):
-        """Tosses a coin, and returns HEADS or TAILS in chat."""
-        n = randint(0,1)
-        channel.reply("^3The coin is: ^5{}".format("HEADS" if n else "TAILS"))
+        """Home-team coin toss. Only a player on red (the home team, team1 in !mverify) may flip,
+        and they must call it: !cointoss heads|tails. The result says whether the call won."""
+        home = self._home_team_name()
+        team = str(player.team)
+        if team == "blue":
+            channel.reply(f"^3Only the home team (^7{home}^3) can flip the coin.")
+            return
+        if team != "red":
+            channel.reply(f"^3Someone on ^7{home}^3 must flip the coin.")
+            return
+
+        call = msg[1].lower() if len(msg) > 1 else ""
+        if call not in COIN_CALLS:
+            channel.reply(f"^7{home}^3: call it first - ^5!cointoss heads ^3or ^5!cointoss tails^3.")
+            return
+
+        result = "heads" if randint(0, 1) else "tails"
+        outcome = "^2won" if result == call else "^1lost"
+        channel.reply(f"^7{_text(player.name)}^3 called ^5{call.upper()}^3 for ^7{home}^3. "
+                      f"The coin is: ^5{result.upper()}^3 - ^7{home} {outcome}^3 the call.")
 
     def cmd_switch(self, player, msg, channel):
         """Switches the teams of the two players."""

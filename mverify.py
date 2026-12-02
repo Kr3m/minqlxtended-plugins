@@ -11,7 +11,23 @@ The roster comes from the tournament site's match API::
 
     GET <qlx_mverify_apiUrl>/api/v1/match/<match_id>
     -> {"id": 4, "team1_id": 1, "team2_id": 2,
-        "team1_players": ["7656119..."], "team2_players": ["7656119..."]}
+        "team1_players": ["7656119..."], "team2_players": ["7656119..."],
+        "team1_name": "Sloppy Snowjobs", "team2_name": "Ctrl Alt Defrost"}
+
+Team mapping is fixed: team1 is ALWAYS red and team2 is ALWAYS blue.
+
+Team correction: every run moves rostered players who are on red/blue but on the wrong colour
+to their assigned colour, whatever the team sizes (1v0, 2v3, 4v4 ...). Misplaced red and blue
+players are paired and swapped with Player.switch(); the rest are moved with put(). Spectators
+and unrostered players are never moved, only reported. The report is produced from a fresh
+snapshot taken after the moves.
+
+team1_name / team2_name are optional (missing or null = no name). When present, !mverify sets
+cg_redTeamName to team1_name and cg_blueTeamName to team2_name.
+
+On every successful fetch the names are also published for other plugins (myessentials'
+!cointoss reads the home team name from here): qlx_mverify_redTeamName / qlx_mverify_blueTeamName
+and the instance attributes red_team_name / blue_team_name. A match without names clears them.
 
 Cvars (all read live on every command, so changing one needs no reload):
 
@@ -31,10 +47,9 @@ and says so.
 
 Command:
 
-    !mverify <match_id>   Permission level 2 (admin). It is read-only, but it makes the server
-                          issue an outbound HTTP request per call, so it is not left open to
-                          every player. <match_id> is a positive integer (<= 4294967295, the
-                          range the API accepts).
+    !mverify <match_id>   Alias !mv. Permission level 2 (admin): it moves players and makes the
+                          server issue an outbound HTTP request per call. <match_id> is a
+                          positive integer (<= 4294967295, the range the API accepts).
 
 SteamIDs are compared as strings throughout (trimmed, exact match).
 """
@@ -49,6 +64,11 @@ import requests
 MAX_MATCH_ID = 4294967295
 API_PATH = "/api/v1/match"
 FRAGDEX_CACHE_TTL = 300  # seconds a linked-accounts lookup is reused
+MAX_TEAM_NAME = 32       # cg_redTeamName / cg_blueTeamName length cap after sanitizing
+TEAM_CVARS = {"red": "cg_redTeamName", "blue": "cg_blueTeamName"}
+# Fixed contract with the tournament site: team1 always plays red, team2 always plays blue.
+MAPPING = {1: "red", 2: "blue"}
+TEAM_OF_COLOUR = {"red": 1, "blue": 2}
 
 try:
     # Reuse fragdex.py's URL normalizer when the plugin is importable.
@@ -86,9 +106,27 @@ def normalize_api_url(raw):
     return url
 
 
-def parse_roster(data):
-    """Validate the API JSON and return (team1, team2) as lists of stripped SteamID strings.
+def sanitize_team_name(value):
+    """Make an API team name safe for a QL cvar and for chat. Returns "" for missing/null.
 
+    Removes characters that break a cvar value or an info string (" ; \\ and every control
+    character, which covers \r and \n), replaces % with a full-width ％ (the QL client treats %
+    as a format code), collapses whitespace runs, and caps the length at MAX_TEAM_NAME.
+    """
+    if value is None:
+        return ""
+    text = str(value)
+    text = "".join(" " if ch in "\r\n\t" else ch for ch in text
+                   if ch not in '";\\' and (ch in "\r\n\t" or (ord(ch) >= 32 and ord(ch) != 127)))
+    text = " ".join(text.replace("%", "\uff05").split())
+    return text[:MAX_TEAM_NAME].strip()
+
+
+def parse_roster(data):
+    """Validate the API JSON and return (team1, team2, team1_name, team2_name).
+
+    team1/team2 are lists of stripped SteamID strings. The names are sanitized strings, ""
+    when the payload has no name (older payloads), so callers never see None.
     Raises ValueError with a human-readable message on any structural problem.
     """
     if not isinstance(data, dict):
@@ -104,10 +142,11 @@ def parse_roster(data):
         rosters.append([str(sid).strip() for sid in value if str(sid).strip()])
     if not rosters[0] and not rosters[1]:
         raise ValueError("both rosters are empty")
-    return rosters[0], rosters[1]
+    return (rosters[0], rosters[1],
+            sanitize_team_name(data.get("team1_name")), sanitize_team_name(data.get("team2_name")))
 
 
-def compare_rosters(team1, team2, live, linked=None):
+def compare_rosters(team1, team2, live, linked=None, team1_name="", team2_name=""):
     """Pure comparison of API rosters against a live snapshot.
 
     :param team1: SteamID strings of API team1.
@@ -117,6 +156,9 @@ def compare_rosters(team1, team2, live, linked=None):
     :param linked: optional {live_sid: rostered_sid} from Fragdex linked accounts; a live
                    player not in the roster but linked to a rostered SteamID counts as that
                    rostered entry (the linked-account exception).
+    :param team1_name: sanitized API team1 name ("" if none); carried through as
+                       summary["team_names"] keyed by both roster number and colour.
+    :param team2_name: likewise for team2.
     :returns: summary dict (see the keys built below); contains no game objects.
     """
     roster = {sid: 1 for sid in team1}
@@ -130,41 +172,13 @@ def compare_rosters(team1, team2, live, linked=None):
             alias_of[alt] = primary
             roster[alt] = roster[primary]
 
-    def wrong_count(mapping):
-        # mapping: API roster number -> colour. Count rostered players standing on the other colour.
-        n = 0
-        for colour in ("red", "blue"):
-            for _name, sid in live[colour]:
-                r = roster.get(sid)
-                if r is not None and mapping[r] != colour:
-                    n += 1
-        return n
-
-    # Decision point: team1/team2 -> red/blue. The API says nothing about colours, and a
-    # tournament match has no fixed "team1 is red" rule. Instead of a cvar that an admin has to
-    # remember to flip per match, we pick whichever assignment yields the fewest wrong-team
-    # players. Non-roster players are identical under both assignments so they don't influence it.
-    a = {1: "red", 2: "blue"}
-    b = {1: "blue", 2: "red"}
-    wa, wb = wrong_count(a), wrong_count(b)
-    if wa <= wb:
-        mapping, wrong_n = a, wa
-    else:
-        mapping, wrong_n = b, wb
-    on_teams = sum(1 for c in ("red", "blue") for _n, sid in live[c] if sid in roster)
-    if on_teams == 0:
-        ambiguity = "no rostered players are on red/blue, so the mapping could not be inferred"
-    elif wa == wb:
-        ambiguity = f"both assignments give {wa} wrong-team player(s); mapping is a guess"
-    else:
-        ambiguity = ""
-    colour_of = dict(mapping)
-    team_of_colour = {c: r for r, c in mapping.items()}
+    wrong_n = sum(1 for c in ("red", "blue") for _n, sid in live[c]
+                  if sid in roster and sid not in overlap and MAPPING[roster[sid]] != c)
 
     teams = {}
     linked_ok = []
     for colour in ("red", "blue"):
-        expected = team_of_colour[colour]
+        expected = TEAM_OF_COLOUR[colour]
         t = {"not_in_roster": [], "wrong_team": [], "from": {1: [], 2: []}, "ok": 0}
         for name, sid in live[colour]:
             r = roster.get(sid)
@@ -194,9 +208,11 @@ def compare_rosters(team1, team2, live, linked=None):
     spectating = [(n, sid, roster[sid]) for n, sid in live["spectator"] if sid in roster]
     missing = [(sid, roster[sid]) for sid in list(team1) + [s for s in team2 if s not in set(team1)] if sid not in on_server]
 
+    names = {1: team1_name or "", 2: team2_name or ""}
     return {
-        "mapping": {1: colour_of[1], 2: colour_of[2]},
-        "mapping_ambiguity": ambiguity,
+        "mapping": dict(MAPPING),
+        # 1/2 -> API name; "red"/"blue" -> name of the team that plays that colour.
+        "team_names": {1: names[1], 2: names[2], "red": names[1], "blue": names[2]},
         "teams": teams,
         "linked_ok": linked_ok,
         "spectating": spectating,
@@ -212,9 +228,12 @@ def format_summary(match_id, s):
     """Turn a summary dict into (level, text) lines; level is "info" or "warning"."""
     lines = []
     m = s["mapping"]
-    lines.append(("info", f"match {match_id}: inferred team1={m[1]}, team2={m[2]}"))
-    if s["mapping_ambiguity"]:
-        lines.append(("warning", f"mapping ambiguous: {s['mapping_ambiguity']}"))
+    names = s.get("team_names") or {}
+
+    def label(r):
+        return f"team{r}={m[r]}" + (f" ({names[r]})" if names.get(r) else "")
+
+    lines.append(("info", f"match {match_id}: {label(1)}, {label(2)}"))
     if s["overlap"]:
         lines.append(("warning", f"SteamID(s) in BOTH rosters: {', '.join(s['overlap'])}"))
     for colour in ("red", "blue"):
@@ -241,12 +260,40 @@ def format_summary(match_id, s):
     return lines
 
 
+def team_name_updates(s):
+    """Decide the cg_redTeamName / cg_blueTeamName updates for a summary. Pure; touches no cvars.
+
+    :returns: {cvar: name}, only for colours that have a non-empty name.
+    """
+    names = s.get("team_names") or {}
+    return {TEAM_CVARS[c]: names[c] for c in ("red", "blue") if names.get(c)}
+
+
+def plan_moves(s):
+    """Which live SteamIDs must change colour. Pure.
+
+    Only players listed in a team's "wrong_team" are candidates, so spectators, unrostered
+    players and SteamIDs in both rosters are never moved. Linked alts count as their rostered
+    primary (compare_rosters already put them in wrong_team when misplaced).
+
+    :returns: {"to_blue": [sid on red that belongs on blue], "to_red": [sid on blue for red]}
+    """
+    return {"to_blue": [sid for _n, sid, _exp, _act in s["teams"]["red"]["wrong_team"]],
+            "to_red": [sid for _n, sid, _exp, _act in s["teams"]["blue"]["wrong_team"]]}
+
+
 class mverify(minqlxtended.Plugin):
     def __init__(self):
         super().__init__()
         self.set_cvar_once("qlx_mverify_enable", "1")
         self.set_cvar_once("qlx_mverify_apiUrl", "")
         self.set_cvar_once("qlx_mverify_timeout", "5")
+        # Shared with other plugins (myessentials' !cointoss): the home (red, team1) and away
+        # (blue, team2) names of the last match fetched by !mverify. "" = unknown / no name.
+        self.set_cvar_once("qlx_mverify_redTeamName", "")
+        self.set_cvar_once("qlx_mverify_blueTeamName", "")
+        self.red_team_name = ""
+        self.blue_team_name = ""
         self.add_command(["mverify", "mv"], self.cmd_mverify, permission=2, usage="<match_id>")
         # qlx_fragdexUrl / qlx_fragdexKey are deliberately NOT set_cvar_once here: fragdex.py
         # owns their defaults and duplicating them risks a load-order conflict. Read-only.
@@ -258,7 +305,7 @@ class mverify(minqlxtended.Plugin):
     def fetch_roster(self, base_url, match_id, timeout):
         """Blocking HTTP GET + parse. Only ever called from a worker thread; touches no game state.
 
-        Returns (team1, team2). Raises RuntimeError with a caller-safe message.
+        Returns (team1, team2, team1_name, team2_name). Raises RuntimeError with a caller-safe message.
         """
         url = f"{base_url}{API_PATH}/{match_id}"
         try:
@@ -374,18 +421,84 @@ class mverify(minqlxtended.Plugin):
                 live[team].append((name, sid))
         return live
 
-    def verify(self, team1, team2, linked=None):
+    def verify(self, team1, team2, linked=None, team1_name="", team2_name=""):
         """Compare rosters to the current server state and return the summary dict (main thread)."""
-        return compare_rosters(team1, team2, self.snapshot_live(), linked)
+        return compare_rosters(team1, team2, self.snapshot_live(), linked, team1_name, team2_name)
 
     def emit(self, channel, match_id, summary):
-        for level, text in format_summary(match_id, summary):
+        self.emit_lines(channel, format_summary(match_id, summary))
+
+    def correct_teams(self, summary):
+        """Move misplaced rostered players to their assigned colour. Main thread only.
+
+        Each player is re-resolved by SteamID and its team re-read right before the move, so a
+        player who left, went to spectator or was already moved since the snapshot is skipped.
+        Misplaced red and blue players are swapped in pairs with Player.switch(); whoever is
+        left over is moved with put(). Team sizes don't matter (2v3, 1v0 ... all work).
+
+        :returns: list of (level, text) lines describing what was done.
+        """
+        plan = plan_moves(summary)
+        if not plan["to_blue"] and not plan["to_red"]:
+            return []
+        by_sid = {}
+        for p in self.players():
+            if not p.is_bot:
+                by_sid.setdefault(str(p.steam_id).strip(), p)
+
+        def still_on(sids, colour):
+            # Double check right before moving: still connected and still on the wrong colour.
+            return [by_sid[sid] for sid in sids if sid in by_sid and str(by_sid[sid].team) == colour]
+
+        to_blue = still_on(plan["to_blue"], "red")
+        to_red = still_on(plan["to_red"], "blue")
+        lines = []
+        npairs = min(len(to_blue), len(to_red))
+        for p_red, p_blue in zip(to_blue[:npairs], to_red[:npairs]):
+            try:
+                p_red.switch(p_blue)
+                lines.append(("info", f"switched {p_red.clean_name} (to blue) <-> {p_blue.clean_name} (to red)"))
+            except Exception as e:  # noqa: BLE001 - report and keep going with the others
+                self.logger.exception("mverify: switch failed")
+                lines.append(("warning", f"could not switch {p_red.clean_name} <-> {p_blue.clean_name}: {e}"))
+        for p, target in [(p, "blue") for p in to_blue[npairs:]] + [(p, "red") for p in to_red[npairs:]]:
+            try:
+                p.put(target)
+                lines.append(("info", f"moved {p.clean_name} to {target}"))
+            except Exception as e:  # noqa: BLE001
+                self.logger.exception("mverify: put failed")
+                lines.append(("warning", f"could not move {p.clean_name} to {target}: {e}"))
+        return lines
+
+    def emit_lines(self, channel, lines):
+        for level, text in lines:
             color = "^3" if level == "warning" else "^7"
             channel.reply(f"^6mverify^7: {color}{text}")
             if level == "warning":
                 self.logger.warning("mverify: %s", text)
             else:
                 self.logger.info("mverify: %s", text)
+
+    def publish_team_names(self, team1_name, team2_name):
+        """Share the fetched names with other plugins. Main thread only. Called on every
+        successful fetch, so a match without names clears the previous match's names."""
+        self.red_team_name = team1_name or ""
+        self.blue_team_name = team2_name or ""
+        self.set_cvar("qlx_mverify_redTeamName", self.red_team_name)
+        self.set_cvar("qlx_mverify_blueTeamName", self.blue_team_name)
+
+    def apply_team_names(self, channel, summary):
+        """Set cg_redTeamName / cg_blueTeamName from the summary's team names. Main thread only (it is
+        called from the next_frame callback): cvar writes must not happen on a worker thread."""
+        updates = team_name_updates(summary)
+        if not updates:
+            self.logger.info("mverify: no team names in API response; cg_redTeamName/cg_blueTeamName unchanged")
+            return
+        for cvar, name in updates.items():
+            self.set_cvar(cvar, name)
+        text = ", ".join(f"{cvar}={name}" for cvar, name in updates.items())
+        channel.reply(f"^6mverify^7: set {text}")
+        self.logger.info("mverify: set %s", text)
 
     # ---- command ----------------------------------------------------------------------------
 
@@ -429,14 +542,16 @@ class mverify(minqlxtended.Plugin):
     @minqlxtended.thread
     def fetch_and_verify(self, base_url, match_id, timeout, channel, fdx=None, live_sids=None):
         try:
-            team1, team2 = self.fetch_roster(base_url, match_id, timeout)
+            team1, team2, team1_name, team2_name = self.fetch_roster(base_url, match_id, timeout)
             error = None
         except RuntimeError as e:
             team1 = team2 = None
+            team1_name = team2_name = ""
             error = str(e)
         except Exception:
             self.logger.exception("mverify: unexpected error while fetching")
             team1 = team2 = None
+            team1_name = team2_name = ""
             error = "unexpected error (see server log)"
 
         linked, fdx_unavailable = {}, False
@@ -454,12 +569,29 @@ class mverify(minqlxtended.Plugin):
             if error:
                 channel.reply(f"^6mverify^7: ^1error^7: {error}")
                 return
+            try:
+                self.publish_team_names(team1_name, team2_name)
+            except Exception:
+                self.logger.exception("mverify: publishing team names failed")
             if fdx_unavailable:
                 channel.reply("^6mverify^7: ^3linked-account check unavailable (Fragdex error); roster-only results.")
             try:
-                self.emit(channel, match_id, self.verify(team1, team2, linked))
+                summary = self.verify(team1, team2, linked, team1_name, team2_name)
+                moves = self.correct_teams(summary)
+                if moves:
+                    self.emit_lines(channel, moves)
+                    # put/switch run synchronously on the game thread, so a fresh snapshot
+                    # already shows the corrected teams; report that state, not the old one.
+                    summary = self.verify(team1, team2, linked, team1_name, team2_name)
+                self.emit(channel, match_id, summary)
             except Exception:
                 self.logger.exception("mverify: verification failed")
                 channel.reply("^6mverify^7: ^1error^7: verification failed (see server log)")
+                return
+            try:
+                self.apply_team_names(channel, summary)
+            except Exception:
+                self.logger.exception("mverify: setting team name cvars failed")
+                channel.reply("^6mverify^7: ^1error^7: could not set cg_redTeamName/cg_blueTeamName (see server log)")
 
         finish()
