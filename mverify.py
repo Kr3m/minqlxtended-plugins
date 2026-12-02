@@ -45,11 +45,26 @@ thread as the roster fetch, are cached for FRAGDEX_CACHE_TTL seconds so !mverify
 repeated freely, and if Fragdex is unreachable the command falls back to roster-only results
 and says so.
 
-Command:
+Commands (alias !mv; permission level 2 (admin): they make the server issue an outbound
+HTTP request per call, and the <match_id> form moves players):
 
-    !mverify <match_id>   Alias !mv. Permission level 2 (admin): it moves players and makes the
-                          server issue an outbound HTTP request per call. <match_id> is a
-                          positive integer (<= 4294967295, the range the API accepts).
+    !mverify              List the site's upcoming matches so an admin can pick an ID:
+                              GET <qlx_mverify_apiUrl>/api/v1/match
+                              -> [{"id": 25, "team1_name": "...", "team2_name": "...",
+                                   "status": "PENDING"}, ...]
+                          Each match is shown as "MATCH ID# 25" / "<team1> vs. <team2>" /
+                          "[PENDING]", separated by a blank line. Quake colour codes (^0-^9) in
+                          team names are kept so names render in colour; only control
+                          characters / newlines are removed, " becomes ' and % becomes a
+                          full-width ％. At most MAX_LISTED matches are shown (the rest are
+                          counted). An empty list replies "no upcoming matches found". Entries
+                          without an integer id are skipped (logged). Nothing is moved and no
+                          cvars are written.
+    !mverify <match_id>   Verify the server against that match's roster, correct the teams and
+                          set the team names (see above). <match_id> is a positive integer
+                          (<= 4294967295, the range the API accepts).
+
+Any other argument count, or a non-integer / out-of-range ID, prints the usage.
 
 SteamIDs are compared as strings throughout (trimmed, exact match).
 """
@@ -61,10 +76,15 @@ import urllib.parse
 import minqlxtended
 import requests
 
+VERSION = "1.0.0"
+
 MAX_MATCH_ID = 4294967295
 API_PATH = "/api/v1/match"
 FRAGDEX_CACHE_TTL = 300  # seconds a linked-accounts lookup is reused
 MAX_TEAM_NAME = 32       # cg_redTeamName / cg_blueTeamName length cap after sanitizing
+MAX_DISPLAY_NAME = 80    # chat-only cap for names in the match list (colour codes count)
+MAX_STATUS = 24          # chat-only cap for a match status in the match list
+MAX_LISTED = 10          # most matches the bare !mverify prints, to avoid flooding chat
 TEAM_CVARS = {"red": "cg_redTeamName", "blue": "cg_blueTeamName"}
 # Fixed contract with the tournament site: team1 always plays red, team2 always plays blue.
 MAPPING = {1: "red", 2: "blue"}
@@ -120,6 +140,67 @@ def sanitize_team_name(value):
                    if ch not in '";\\' and (ch in "\r\n\t" or (ord(ch) >= 32 and ord(ch) != 127)))
     text = " ".join(text.replace("%", "\uff05").split())
     return text[:MAX_TEAM_NAME].strip()
+
+
+def sanitize_display_text(value, limit=MAX_DISPLAY_NAME):
+    """Make API text safe to print in chat while keeping Quake colour codes. "" for missing/null.
+
+    Unlike sanitize_team_name (which feeds a cvar and so also drops ; and \\), this is for chat
+    display only: ^0-^9 colour codes are kept, control characters (\\r \\n \\t included) become
+    spaces so a name cannot inject extra chat lines, " becomes ' (the engine cannot escape it),
+    % becomes a full-width ％ (the QL client treats % as a format code) and whitespace runs
+    collapse. The length cap is generous because the chat channel wraps long lines itself; a
+    lone ^ left dangling by the cut is dropped.
+    """
+    if value is None:
+        return ""
+    text = "".join(" " if ord(ch) < 32 or ord(ch) == 127 else ch for ch in str(value))
+    text = " ".join(text.replace('"', "'").replace("%", "\uff05").split())
+    return text[:limit].rstrip().rstrip("^").rstrip()
+
+
+def parse_match_list(data):
+    """Validate the GET /api/v1/match JSON. Returns (matches, skipped).
+
+    matches is a list of {"id": int, "team1_name": str, "team2_name": str, "status": str} with
+    display-sanitized text ("" when a field is missing/null), in API order. skipped counts
+    entries that are not objects or have no positive integer id. Raises ValueError when the
+    payload is not a JSON array.
+    """
+    if not isinstance(data, list):
+        raise ValueError("response is not a JSON array")
+    matches, skipped = [], 0
+    for entry in data:
+        mid = entry.get("id") if isinstance(entry, dict) else None
+        if isinstance(mid, str) and re.fullmatch(r"[0-9]+", mid.strip()):
+            mid = int(mid.strip())
+        if isinstance(mid, bool) or not isinstance(mid, int) or not 1 <= mid <= MAX_MATCH_ID:
+            skipped += 1
+            continue
+        matches.append({"id": mid,
+                        "team1_name": sanitize_display_text(entry.get("team1_name")),
+                        "team2_name": sanitize_display_text(entry.get("team2_name")),
+                        "status": sanitize_display_text(entry.get("status"), MAX_STATUS)})
+    return matches, skipped
+
+
+def format_match_list(matches, limit=MAX_LISTED):
+    """Turn parse_match_list output into chat lines ("" = blank separator line). Pure.
+
+    Every name is followed by ^7 so a name's colour codes never bleed into the rest of the line.
+    """
+    if not matches:
+        return ["^6mverify^7: no upcoming matches found."]
+    shown = matches[:limit]
+    head = f"^6mverify^7: {len(matches)} match{'es' if len(matches) != 1 else ''}"
+    if len(matches) > len(shown):
+        head += f" (showing the first {len(shown)})"
+    lines = [head + " - use ^5!mv <id>^7 to verify:"]
+    for m in shown:
+        t1 = m["team1_name"] or "TBD"
+        t2 = m["team2_name"] or "TBD"
+        lines += ["", f"^3MATCH ID# ^7{m['id']}", f"^7{t1}^7 vs. {t2}^7", f"^7[{m['status'] or 'UNKNOWN'}^7]"]
+    return lines
 
 
 def parse_roster(data):
@@ -294,7 +375,7 @@ class mverify(minqlxtended.Plugin):
         self.set_cvar_once("qlx_mverify_blueTeamName", "")
         self.red_team_name = ""
         self.blue_team_name = ""
-        self.add_command(["mverify", "mv"], self.cmd_mverify, permission=2, usage="<match_id>")
+        self.add_command(["mverify", "mv"], self.cmd_mverify, permission=2, usage="[<match_id>]")
         # qlx_fragdexUrl / qlx_fragdexKey are deliberately NOT set_cvar_once here: fragdex.py
         # owns their defaults and duplicating them risks a load-order conflict. Read-only.
         self._fdx_cache = {}      # steam_id -> (expires_at, [linked steam_ids]); worker threads only
@@ -302,12 +383,9 @@ class mverify(minqlxtended.Plugin):
 
     # ---- helpers ----------------------------------------------------------------------------
 
-    def fetch_roster(self, base_url, match_id, timeout):
-        """Blocking HTTP GET + parse. Only ever called from a worker thread; touches no game state.
-
-        Returns (team1, team2, team1_name, team2_name). Raises RuntimeError with a caller-safe message.
-        """
-        url = f"{base_url}{API_PATH}/{match_id}"
+    def _http_get(self, url, timeout):
+        """Blocking GET of the match API. Worker thread only. Returns the response (any status);
+        raises RuntimeError with a caller-safe message on timeout / connection / URL errors."""
         try:
             res = requests.get(url, timeout=timeout, headers={"Accept": "application/json"})
         except requests.Timeout:
@@ -319,7 +397,15 @@ class mverify(minqlxtended.Plugin):
         except requests.RequestException as e:
             self.logger.warning("mverify: bad request for %s: %s", url, e)
             raise RuntimeError("invalid qlx_mverify_apiUrl") from None
+        return res
 
+    def fetch_roster(self, base_url, match_id, timeout):
+        """Blocking HTTP GET + parse. Only ever called from a worker thread; touches no game state.
+
+        Returns (team1, team2, team1_name, team2_name). Raises RuntimeError with a caller-safe message.
+        """
+        url = f"{base_url}{API_PATH}/{match_id}"
+        res = self._http_get(url, timeout)
         if res.status_code == 404:
             self.logger.warning("mverify: match %s not found (404)", match_id)
             raise RuntimeError(f"match {match_id} not found")
@@ -331,6 +417,25 @@ class mverify(minqlxtended.Plugin):
         except ValueError as e:
             self.logger.warning("mverify: bad API payload from %s: %s", url, e)
             raise RuntimeError(f"unusable API response: {e}") from None
+
+    def fetch_match_list(self, base_url, timeout):
+        """Blocking GET of the upcoming-match list + parse. Worker thread only; touches no game
+        state. Returns (matches, skipped) as parse_match_list does. Raises RuntimeError with a
+        caller-safe message."""
+        url = base_url + API_PATH
+        res = self._http_get(url, timeout)
+        if res.status_code != 200:
+            self.logger.warning("mverify: HTTP %s from %s", res.status_code, url)
+            raise RuntimeError(f"API returned HTTP {res.status_code}")
+        try:
+            matches, skipped = parse_match_list(res.json())
+        except ValueError as e:
+            self.logger.warning("mverify: bad match list payload from %s: %s", url, e)
+            raise RuntimeError(f"unusable API response: {e}") from None
+        if skipped:
+            self.logger.warning("mverify: skipped %d match list entr%s without a valid id",
+                                skipped, "y" if skipped == 1 else "ies")
+        return matches, skipped
 
     def _fragdex_config(self, timeout):
         """Read fragdex.py's cvars (main thread). Returns {"url", "key", "timeout"} or None when
@@ -512,15 +617,23 @@ class mverify(minqlxtended.Plugin):
             channel.reply("^6mverify^7: apiUrl not configured. Set ^3qlx_mverify_apiUrl^7 (e.g. https://kr3m.one).")
             return
 
-        if len(msg) != 2 or not re.fullmatch(r"[0-9]+", msg[1]) or not (1 <= int(msg[1]) <= MAX_MATCH_ID):
+        if len(msg) == 2:
+            if not re.fullmatch(r"[0-9]+", msg[1]) or not (1 <= int(msg[1]) <= MAX_MATCH_ID):
+                return minqlxtended.RET_USAGE
+        elif len(msg) != 1:
             return minqlxtended.RET_USAGE
 
-        match_id = int(msg[1])
         try:
             timeout = min(30.0, max(1.0, self.get_cvar("qlx_mverify_timeout", float, 5.0)))
         except ValueError:
             timeout = 5.0
 
+        if len(msg) == 1:
+            channel.reply("^6mverify^7: fetching upcoming matches...")
+            self.fetch_and_list(base_url, timeout, channel)
+            return
+
+        match_id = int(msg[1])
         channel.reply(f"^6mverify^7: fetching match {match_id}...")
         # Snapshot now (main thread) the red/blue SteamIDs the worker may need to look up in
         # Fragdex; the roster comparison itself still uses a fresh snapshot at reply time.
@@ -528,6 +641,29 @@ class mverify(minqlxtended.Plugin):
         live_sids = [sid for colour in ("red", "blue") for _name, sid in snap[colour]]
         self.fetch_and_verify(base_url, match_id, timeout, channel,
                               self._fragdex_config(timeout), live_sids)
+
+    # Same async pattern as fetch_and_verify below: HTTP on the worker, chat on the game thread.
+    @minqlxtended.thread
+    def fetch_and_list(self, base_url, timeout, channel):
+        matches, error = [], None
+        try:
+            matches, _skipped = self.fetch_match_list(base_url, timeout)
+        except RuntimeError as e:
+            error = str(e)
+        except Exception:
+            self.logger.exception("mverify: unexpected error while fetching the match list")
+            error = "unexpected error (see server log)"
+
+        @minqlxtended.next_frame
+        def finish():
+            if error:
+                channel.reply(f"^6mverify^7: ^1error^7: {error}")
+                return
+            self.logger.info("mverify: listed %d upcoming match(es)", len(matches))
+            # One reply: the chat channel splits on \n (blank lines included) and batches lines.
+            channel.reply("\n".join(format_match_list(matches)))
+
+        finish()
 
     # Decision point: async strategy. The hook/command handlers run on the server's main thread,
     # so a blocking requests.get would freeze the game frame for up to the timeout. Precedent in
