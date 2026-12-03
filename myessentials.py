@@ -37,13 +37,6 @@ from collections import deque
 
 DATETIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 TIME_FORMAT = "%H:%M:%S"
-DEFAULT_HOME_TEAM = "Red Team"  # !cointoss home team name until mverify publishes one
-COIN_CALLS = ("heads", "tails")
-
-
-def _text(value):
-    """Chat-safe text: the QL client treats % as a format code, so swap in a full-width ％."""
-    return str(value).replace("%", "％")
 
 # This code makes sure the required superclass is loaded automatically
 try:
@@ -59,7 +52,7 @@ except:
         minqlxtended.CHAT_CHANNEL.reply("^1iouonegirl abstract plugin download failed^7: {}".format(e))
         raise
 
-VERSION = "1.0.1"
+VERSION = "v0.11.2"  # v0.11.1 + minqlxtended forward-compatibility fixes
 
 class myessentials(iouonegirlPlugin):
     database = minqlxtended.database.Redis
@@ -153,15 +146,15 @@ class myessentials(iouonegirlPlugin):
             pass
 
     def find_by_name_or_id(self, player, target):
-        # legacy: a bare integer is a client ID and resolves before any name matching,
-        # like stock essentials. The iouonegirl resolver merges the ID hit into the
-        # name-substring matches and then bails out as "ambiguous", so "!switch 1 3"
-        # listed alternatives (e.g. "Kr3m" also contains "3") instead of acting.
+        # COMPAT (minqlxtended): a bare integer 0-63 is a client ID and resolves before any
+        # name matching, like stock essentials. The iouonegirl resolver merges the ID hit into
+        # the name-substring matches and then reports them as ambiguous, so "!switch 1 3" listed
+        # alternatives ("Kr3m" also contains "3") instead of acting.
         if target.isdigit() and 0 <= int(target) < 64:
             try:
                 return self.player(int(target))
             except minqlxtended.NonexistentPlayerError:
-                # Empty slot: fall back to the superclass' name/substring behavior.
+                # Empty slot: fall back to name/substring matching (e.g. a player named "31337").
                 matches = []
                 for p in self.find_player(target):
                     if p not in matches:
@@ -178,13 +171,12 @@ class myessentials(iouonegirlPlugin):
                     return None
                 return matches.pop()
 
-        # Names, partial names and the id:X syntax keep the superclass behavior,
-        # including the "A total of N players matched" disambiguation.
+        # Names, partial names and id:X keep the superclass behavior.
         try:
             return super().find_by_name_or_id(player, target)
         except minqlxtended.NonexistentPlayerError:
-            # COMPAT: minqlxtended's Plugin.player() raises NonexistentPlayerError for
-            # an empty client slot, but the superclass only expects ValueError there.
+            # COMPAT (minqlxtended): Plugin.player() raises for an empty client slot, but the
+            # superclass only expects ValueError there.
             player.tell("Sorry, but no players matched your tokens: {}.".format(target))
             return None
 
@@ -220,8 +212,7 @@ class myessentials(iouonegirlPlugin):
                 return minqlxtended.Return.STOP_ALL
 
             map_name = split_args[0].lower()
-            # Validate explicit factories only; mymaps or native QL resolves omitted ones.
-            factory = split_args[1] if len(split_args) > 1 else None
+            factory = split_args[1] if len(split_args) > 1 else self.game.factory
             if map_name in self.mappool:
                 if factory and factory not in self.mappool[map_name]:
                     caller.tell("This factory is not allowed on that map. Use {}mappool to see available options."
@@ -317,10 +308,9 @@ class myessentials(iouonegirlPlugin):
 
         return minqlxtended.Return.STOP_ALL
 
-    # COMPAT: minqlxtended removed the Plugin.shuffle/pause/unpause/slap/slay/switch/
-    # lock/unlock/allready/abort convenience wrappers that classic minqlx had; they now
-    # live on Game. Calling them on self raised AttributeError, which the command
-    # dispatcher swallows silently. Route them through self.game like stock essentials.
+    # COMPAT (minqlxtended): the Plugin.shuffle/pause/unpause/slap/slay/switch/lock/unlock/
+    # allready/abort wrappers of classic minqlx were removed; they live on Game. Calling them
+    # on self raised AttributeError, which the command dispatcher swallows silently.
     def cmd_shuffle(self, player, msg, channel):
         """Forces a shuffle instantly."""
         self.game.shuffle()
@@ -351,7 +341,7 @@ class myessentials(iouonegirlPlugin):
         else:
             dmg = 0
 
-        self.game.slap(target_player, dmg)  # COMPAT: Plugin.slap was removed
+        self.game.slap(target_player, dmg)
         return minqlxtended.Return.STOP_EVENT
 
     def cmd_slay(self, player, msg, channel):
@@ -363,7 +353,7 @@ class myessentials(iouonegirlPlugin):
         if not target_player:
             return minqlxtended.Return.STOP_EVENT
 
-        self.game.slay(target_player)  # COMPAT: Plugin.slay was removed
+        self.game.slay(target_player)
         return minqlxtended.Return.STOP_ALL
 
     def cmd_enable_sounds(self, player, msg, channel):
@@ -499,45 +489,10 @@ class myessentials(iouonegirlPlugin):
 
         channel.reply("^3Random number is: ^5{}".format(n))
 
-    def _home_team_name(self):
-        """The home (red, team1) team's display name, chat-safe.
-
-        Source order: mverify's shared cvar qlx_mverify_redTeamName, then the loaded mverify
-        plugin's red_team_name attribute, then DEFAULT_HOME_TEAM ("Red Team") before any !mv.
-        """
-        name = (self.get_cvar("qlx_mverify_redTeamName", str, "") or "").strip()
-        if not name:
-            try:
-                plugin = (getattr(self, "plugins", None) or {}).get("mverify")
-            except Exception:  # noqa: BLE001 - plugin registry unavailable: use the default
-                plugin = None
-            name = (getattr(plugin, "red_team_name", "") or "").strip()
-        return _text(name or DEFAULT_HOME_TEAM)
-
     def cmd_cointoss(self, player, msg, channel):
-        """Home-team coin toss. Only a player on red (the home team, team1 in !mverify) may flip,
-        and they must call it: !cointoss heads|tails. The result says whether the call won."""
-        home = self._home_team_name()
-        team = str(player.team)
-        if team == "blue":
-            channel.reply(f"^3Only the home team (^7{home}^3) can flip the coin.")
-            return
-        if team != "red":
-            channel.reply(f"^3Someone on ^7{home}^3 must flip the coin.")
-            return
-
-        call = msg[1].lower() if len(msg) > 1 else ""
-        if call not in COIN_CALLS:
-            channel.reply(f"^7{home}^3: call it first - ^5!cointoss heads ^3or ^5!cointoss tails^3.")
-            return
-
-        result = "heads" if randint(0, 1) else "tails"
-        outcome = "^2won^7" if result == call else "^1lost^7"
-        # Two short replies: one long line was wrapped by the chat output, and the HUD drew the
-        # injected newline as a missing-glyph box right before "the call.".
-        channel.reply(f"^7{_text(player.name)}^3 called ^5{call.upper()}^3 for ^7{home}^3. "
-                      f"The coin is: ^5{result.upper()}^3.")
-        channel.reply(f"^7{home} {outcome} ^3the call.")
+        """Tosses a coin, and returns HEADS or TAILS in chat."""
+        n = randint(0,1)
+        channel.reply("^3The coin is: ^5{}".format("HEADS" if n else "TAILS"))
 
     def cmd_switch(self, player, msg, channel):
         """Switches the teams of the two players."""
@@ -552,9 +507,8 @@ class myessentials(iouonegirlPlugin):
         if not player2:
             return minqlxtended.Return.STOP_EVENT
 
-        # COMPAT: Plugin.switch was removed; Game.switch replaces it and raises
-        # ValueError (e.g. both players on the same team), so reply instead of
-        # letting the dispatcher swallow it silently.
+        # Game.switch raises ValueError (e.g. both players on the same team): say so instead of
+        # letting the dispatcher swallow it.
         try:
             self.game.switch(player1, player2)
         except ValueError as e:
@@ -698,14 +652,14 @@ class myessentials(iouonegirlPlugin):
     def cmd_allready(self, player, msg, channel):
         """Forces all players to ready up."""
         if self.game.state == "warmup":
-            self.game.allready()  # COMPAT: Plugin.allready was removed
+            self.game.allready()
         else:
             channel.reply("But the game's already in progress, you silly goose!")
 
     def cmd_abort(self, player, msg, channel):
         """Forces a game in progress to go back to warmup."""
         if self.game.state != "warmup":
-            self.game.abort()  # COMPAT: Plugin.abort was removed
+            self.game.abort()
         else:
             channel.reply("But the game isn't even on, you doofus!")
 
@@ -719,7 +673,10 @@ class myessentials(iouonegirlPlugin):
 
     def cmd_help(self, player, msg, channel):
         # TODO: Perhaps print some essential commands in !help
-        player.tell("minqlx: ^6{}^7 - Plugins: ^6{}".format(minqlxtended.__version__, minqlxtended.__plugins_version__))
+        # COMPAT (minqlxtended): plugins_version() replaces minqlx's __plugins_version__.
+        plugins_version = getattr(minqlxtended, "plugins_version", None)
+        plugins_version = plugins_version() if plugins_version else getattr(minqlxtended, "__plugins_version__", "?")
+        player.tell("minqlx: ^6{}^7 - Plugins: ^6{}".format(minqlxtended.__version__, plugins_version))
         player.tell("See ^6github.com/MinoMino/minqlx^7 for more info about the mod and its commands.")
         return minqlxtended.Return.STOP_ALL
 
