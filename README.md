@@ -120,7 +120,7 @@ minqlxtended and the `requests` package.
 
 ## quakepub.py — tournament essentials (replaces myessentials, mymaps and mverify)
 
-`VERSION = "1.1.1"`. quakepub is one plugin that does the work of four:
+Author: Kr3m. `VERSION = "1.1.2"`. quakepub is one plugin that does the work of four:
 
 | Replaces | What quakepub keeps |
 |---|---|
@@ -164,6 +164,9 @@ is downloaded automatically if it's missing.
    `mverify` if any of them is still loaded, so no command is ever answered twice.
 
 To go back, put the old plugin names in `qlx_plugins` and remove `quakepub`.
+
+`!v_quakepub` replies `Currently using Kr3m's quakepub plugin version 1.1.2.` It credits quakepub's
+author and makes no network request. The `iouonegirl.py` superclass is only a dependency.
 
 | Command | Permission | Description |
 |---|---|---|

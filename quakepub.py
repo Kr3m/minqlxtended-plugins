@@ -1,5 +1,10 @@
-# minqlx - A Quake Live server administrator bot.
-# Copyright (C) 2015 Mino <mino@minomino.org>
+# quakepub - tournament essentials for QuakePub servers.
+# Author: Kr3m
+#
+# Derived from minqlx's essentials plugin, Copyright (C) 2015 Mino <mino@minomino.org>, by way of
+# the myessentials variant (iouonegirl's name-or-ID extension). Modified by Kr3m: merged mymaps and mverify, added minqlx /
+# minqlxtended dual-runtime support, the home-team !cointoss / !coinflip and !map pool
+# enforcement.
 
 # This file is part of minqlxtended.
 
@@ -103,9 +108,9 @@ Cvars: qlx_mverify_enable "1", qlx_mverify_apiUrl "" (bare host gets https://, a
 qlx_mverify_redTeamName / qlx_mverify_blueTeamName "" (written by !mverify).
 """
 
-# Based on myessentials: some essential functions, extended by iouonegirl(@gmail.com) to take
-# names for commands instead of ID. You are free to modify this plugin to your custom, except for
-# the version command related code.
+# The plugin subclasses iouonegirlPlugin (iouonegirl.py) only as a runtime dependency: it supplies
+# name-or-ID player lookup and the !v_<plugin> command hook. quakepub reports its own version and
+# author (see iouonegirlplugin_check_version below).
 
 import datetime
 import importlib
@@ -145,7 +150,8 @@ else:
 
 ql_database = importlib.import_module(ql.__name__ + ".database")
 
-VERSION = "1.1.1"
+VERSION = "1.1.2"
+AUTHOR = "^1K^7r3m"  # shown by !v_quakepub / !versions
 
 DATETIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 TIME_FORMAT = "%H:%M:%S"
@@ -195,7 +201,7 @@ except Exception as _import_error:  # noqa: BLE001 - missing or wrong-runtime su
             f.write(res.text)
         from .iouonegirl import iouonegirlPlugin
     except Exception as e:
-        ql.CHAT_CHANNEL.reply("^1iouonegirl abstract plugin load failed^7: {}".format(_text(e)))
+        ql.CHAT_CHANNEL.reply("^1quakepub^7: could not load its iouonegirl.py dependency: {}".format(_text(e)))
         raise
 
 try:
@@ -582,6 +588,21 @@ class quakepub(iouonegirlPlugin):
         self.blue_team_name = ""
         self._fdx_cache = {}      # steam_id -> (expires_at, [linked steam_ids]); worker threads only
         self._fdx_warned = set()  # one-time configuration warnings already logged
+
+    def version_message(self):
+        """The !v_quakepub line: quakepub's own author and version, never the superclass's."""
+        return "^7Currently using {}^7's ^6{}^7 plugin version ^6{}^7.".format(AUTHOR, self.__class__.__name__, VERSION)
+
+    def iouonegirlplugin_check_version(self, player=None, channel=None):
+        """Replaces iouonegirlPlugin's version check, which !v_quakepub, !versions and the
+        admin-connect hook call. The inherited one looked quakepub up in iouonegirl's GitHub repo
+        (always a 404, plus a needless network request), then credited iouonegirl. This one makes
+        no request and credits the actual author. It has no auto-update path: quakepub is not
+        published there."""
+        if channel:
+            channel.reply(self.version_message())
+        elif player:
+            player.tell(self.version_message())
 
     @ql.delay(3)
     def unload_essentials(self):
