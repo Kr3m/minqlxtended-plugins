@@ -1,6 +1,6 @@
 # mverify — tournament match roster verification and team correction
 
-> **quakepub.py 1.1.0 includes mverify.** Everything on this page also applies to quakepub's `!mverify` / `!mv`, with the same cvars and output. On servers running quakepub, don't load `mverify` as well; quakepub unloads it.
+> **quakepub.py (1.1.0 and later) includes mverify.** Everything on this page also applies to quakepub's `!mverify` / `!mv`, with the same cvars and output. On servers running quakepub, don't load `mverify` as well; quakepub unloads it.
 
 `mverify.py` checks the players on Red and Blue against a tournament match roster. It moves
 misplaced rostered players to their assigned colour and writes the team names to

@@ -120,7 +120,7 @@ minqlxtended and the `requests` package.
 
 ## quakepub.py — tournament essentials (replaces myessentials, mymaps and mverify)
 
-`VERSION = "1.1.0"`. quakepub is one plugin that does the work of four:
+`VERSION = "1.1.1"`. quakepub is one plugin that does the work of four:
 
 | Replaces | What quakepub keeps |
 |---|---|
@@ -137,6 +137,10 @@ are unchanged. Server configs, `!seen` history, sound settings and other plugins
 How the merged pieces fit together:
 
 * `!map` is mymaps' version. With `qlx_mymaps_enable 0` it behaves like stock essentials' `!map`.
+* With `qlx_enforceMappool 1`, `!map` follows the map pool the same way `/callvote map` does, whether
+  `qlx_mymaps_enable` is on or off. A map that isn't in the pool is refused. A factory the pool doesn't
+  list for that map is refused. With no factory given, the map's first pool factory is used. If the
+  pool file can't be read, `!map` is blocked. The pool is re-read whenever the file changes.
 * For every `vote_called`, the myessentials checks run first (team size limits, then the
   `qlx_enforceMappool` pool). Next comes mymaps' map-vote rewrite. Auto-pass (`qlx_votepass`) is
   armed only for the vote that actually starts: the reissued vote when a rewrite happened.

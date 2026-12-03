@@ -145,7 +145,7 @@ else:
 
 ql_database = importlib.import_module(ql.__name__ + ".database")
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 
 DATETIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 TIME_FORMAT = "%H:%M:%S"
@@ -574,6 +574,7 @@ class quakepub(iouonegirlPlugin):
         self._cached_pool_path = None
         self._cached_pool_stamp = None
         self._cached_pool_data = None
+        self._cached_pool_factories = None  # map -> every factory the pool lists, for !map enforcement
         self._reissuing_vote = False
 
         # mverify: last published team names, Fragdex linked-account cache and warnings.
@@ -1446,6 +1447,18 @@ class quakepub(iouonegirlPlugin):
 
         explicit_factory = msg[2].strip() if len(msg) > 2 and msg[2].strip() else None
 
+        # qlx_enforceMappool: !map obeys the pool exactly like /callvote map does. Checked before
+        # the qlx_mymaps_enable toggle, so the pool is enforced in both modes. (Restored from
+        # mymaps 5bfd96f; fb9737c dropped it from mymaps and quakepub 1.1.0 inherited that.)
+        if self._enforce_mappool_enabled():
+            allowed, pool_factory = self._validate_against_mappool(map_name, explicit_factory, channel)
+            if not allowed:
+                return STOP_ALL
+            if not self._feature_enabled():
+                return self._load_map(map_name, pool_factory, channel)
+            # The pool's own spelling of the factory, or its first factory for this map.
+            explicit_factory = pool_factory
+
         # Toggle branch:
         # - disabled => reimplement stock !map without pool/default-factory lookup
         # - enabled  => apply enhanced map-pool-aware factory resolution
@@ -1465,6 +1478,50 @@ class quakepub(iouonegirlPlugin):
             return STOP_ALL
 
         return self._load_map(map_name, resolved_factory, channel)
+
+    def _validate_against_mappool(self, map_name, explicit_factory, channel):
+        """Check !map <map> [factory] against the live map pool (qlx_enforceMappool on).
+
+        Returns (True, pool_factory) when allowed: the pool's spelling of the explicit factory
+        (matched case-insensitively), or the map's first pool factory when none was given.
+        Returns (False, None) after telling the channel why when blocked. A missing or unreadable
+        pool blocks !map, since nothing can be verified.
+        """
+        pool = self._parse_map_pool()
+        allowed_by_map = self._cached_pool_factories if pool is not None else None
+        if not allowed_by_map:
+            self.logger.warning(
+                "qlx_enforceMappool is enabled, but map pool could not be loaded; blocking !map %s.",
+                map_name,
+            )
+            channel.reply("^1Cannot change map: qlx_enforceMappool is enabled, but the map pool is unavailable.")
+            return False, None
+
+        allowed_factories = allowed_by_map.get(map_name.lower())
+        if not allowed_factories:
+            self.logger.info("!map %s blocked: not in the map pool (qlx_enforceMappool).", map_name)
+            channel.reply(
+                "^1Map '^7{}^1' is not in the map pool (qlx_enforceMappool is enabled). "
+                "Use ^7{}mappool^1 to see available options.".format(
+                    _text(map_name), _text(self._read_cvar("qlx_commandPrefix", "!") or "!"))
+            )
+            return False, None
+
+        if explicit_factory:
+            for factory in allowed_factories:
+                if factory.lower() == explicit_factory.lower():
+                    return True, factory
+            self.logger.info("!map %s %s blocked: factory not in the map pool (qlx_enforceMappool).",
+                             map_name, explicit_factory)
+            channel.reply(
+                "^1Factory '^7{}^1' is not allowed for '^7{}^1'. Allowed: ^7{}^1.".format(
+                    _text(explicit_factory), _text(map_name), _text(", ".join(allowed_factories))
+                )
+            )
+            return False, None
+
+        # No factory specified: use the first pool factory for this map.
+        return True, allowed_factories[0]
 
     def _rewrite_map_vote(self, caller, vote, args):
         """mymaps' vote_called logic. Returns STOP_ALL when the original vote was replaced by a
@@ -1630,21 +1687,28 @@ class quakepub(iouonegirlPlugin):
     def _vote_feature_enabled(self):
         return self._enabled_cvar("qlx_mymaps_vote_enable")
 
-    def _enabled_cvar(self, name):
-        raw_value = self._read_cvar(name, "1")
-        normalized = raw_value.strip().lower()
+    def _enforce_mappool_enabled(self):
+        return self._enabled_cvar("qlx_enforceMappool", default="0")
+
+    def _enabled_cvar(self, name, default="1"):
+        # Read as a string with _read_cvar: works on both runtimes (classic minqlx's
+        # get_cvar(name, bool) raises on an unset cvar and has no default argument).
+        raw_value = self._read_cvar(name, default)
+        normalized = str(raw_value).strip().lower()
         if normalized in {"1", "true", "on", "yes"}:
             return True
         if normalized in {"0", "false", "off", "no"}:
             return False
 
+        fallback = default.strip().lower() in {"1", "true", "on", "yes"}
         self.logger.warning(
             "Invalid %s value '%s'. Expected 0/1 (or true/false/on/off). "
-            "Falling back to enabled.",
+            "Falling back to %s.",
             name,
             raw_value,
+            "enabled" if fallback else "disabled",
         )
-        return True
+        return fallback
 
     def _get_default_factory_cvar(self):
         return self._read_cvar("qlx_defaultFactory").strip()
@@ -1722,6 +1786,7 @@ class quakepub(iouonegirlPlugin):
             return self._cached_pool_data
 
         parsed = {}
+        allowed = {}  # every listed factory per map (resolution above keeps only the first)
         try:
             with open(pool_path, "r", encoding="utf-8") as pool_file:
                 for line_number, raw_line in enumerate(pool_file, start=1):
@@ -1747,6 +1812,9 @@ class quakepub(iouonegirlPlugin):
                         continue
 
                     key = map_name.lower()
+                    listed = allowed.setdefault(key, [])
+                    if factory.lower() not in (f.lower() for f in listed):
+                        listed.append(factory)
                     if key in parsed and parsed[key] != factory:
                         self.logger.warning(
                             "Duplicate map '%s' in '%s' line %d. Keeping '%s', ignoring '%s'.",
@@ -1767,6 +1835,7 @@ class quakepub(iouonegirlPlugin):
         self._cached_pool_path = pool_path
         self._cached_pool_stamp = pool_stamp
         self._cached_pool_data = parsed
+        self._cached_pool_factories = allowed
         return parsed
 
     def _resolve_map_pool_path(self):
@@ -1809,6 +1878,7 @@ class quakepub(iouonegirlPlugin):
         self._cached_pool_path = None
         self._cached_pool_stamp = None
         self._cached_pool_data = None
+        self._cached_pool_factories = None
 
     # ============================================================================================
     #           mverify: tournament match listing, roster verification, team correction
