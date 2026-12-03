@@ -2,7 +2,7 @@
 
 A flat collection of Quake Live server plugins for minqlxtended / minqlx. Each
 `*.py` file in the repository root is one plugin. Load a plugin by adding its name to
-`qlx_plugins`, e.g. `set qlx_plugins "plugin_manager, quakepub"`.
+`qlx_plugins`, e.g. `set qlx_plugins "plugin_manager, myessentials, quakepub"`.
 
 Per-plugin documentation lives in [`docs/`](docs/) (and `discord_ql_mover.md` for the Discord mover).
 
@@ -118,55 +118,82 @@ minqlxtended and the `requests` package.
 
 ---
 
-## quakepub.py — tournament essentials (replaces myessentials, mymaps and mverify)
+## quakepub.py — tournament add-ons (runs alongside essentials / myessentials)
 
-Author: Kr3m. `VERSION = "1.1.2"`. quakepub is one plugin that does the work of four:
+Author: Kr3m. `VERSION = "2.0.0"`. quakepub replaces **mymaps** and **mverify**, and runs
+**alongside** `essentials` or `myessentials`, which keep every general admin command. Load one of
+them as well. quakepub unloads no plugin.
 
-| Replaces | What quakepub keeps |
+| quakepub contains | Commands / hooks |
 |---|---|
-| `essentials` / `myessentials.py` | Every command, hook, cvar and Redis key, plus `!coinflip` as a second name for the home-team `!cointoss`. |
-| `mymaps.py` | Map-pool-aware `!map` / `!changemap` (priority HIGHEST) and factory rewriting for native `/callvote map` votes. Uses the cvars `qlx_mymaps_enable`, `qlx_mymaps_vote_enable` and `qlx_defaultFactory`. |
-| `mverify.py` | `!mverify` / `!mv`: lists upcoming matches, or verifies a match roster, corrects the teams and sets the team names. Uses the `qlx_mverify_*` cvars and reads Fragdex linked alts. |
+| Home-team coin toss | `!cointoss` / `!coinflip heads\|tails` (permission 1) |
+| Map and map pool (from mymaps and essentials) | `!map` / `!changemap` (permission 2), `!mappool` / `!maps` / `!maplist`, and map-vote enforcement plus factory rewriting in `vote_called` |
+| Match verification (from mverify) | `!mverify` / `!mv [<match_id>]` (permission 2) |
+| Version | `!v_quakepub` |
 
-Every cvar keeps its old name, and the Redis keys (`minqlx:players:*`, `essentials:sounds_enabled`)
-are unchanged. Server configs, `!seen` history, sound settings and other plugins that read
-`qlx_mverify_redTeamName` all carry over. The behaviour of each command is described in the
-[mverify section](#mverifypy--tournament-match-roster-verification-and-team-correction) above, in
-[`docs/mverify.md`](docs/mverify.md) and in the docstrings of `quakepub.py`.
+**Overriding essentials.** `!cointoss`, `!map`, `!changemap`, `!mappool`, `!maps` and `!maplist`
+are also registered by essentials / myessentials. quakepub registers them at **HIGHEST** priority
+(essentials uses NORMAL). Every one of its handlers returns **STOP_ALL**, including when it prints a
+usage line. minqlx and minqlxtended stop running a command's handlers at the first STOP_ALL, so the
+essentials copy never runs and nothing is answered twice, whatever the order in `qlx_plugins`.
 
-How the merged pieces fit together:
+**Votes.** quakepub's `vote_called` hook is also HIGHEST and handles only map votes:
 
-* `!map` is mymaps' version. With `qlx_mymaps_enable 0` it behaves like stock essentials' `!map`.
-* With `qlx_enforceMappool 1`, `!map` follows the map pool the same way `/callvote map` does, whether
-  `qlx_mymaps_enable` is on or off. A map that isn't in the pool is refused. A factory the pool doesn't
-  list for that map is refused. With no factory given, the map's first pool factory is used. If the
-  pool file can't be read, `!map` is blocked. The pool is re-read whenever the file changes.
-* For every `vote_called`, the myessentials checks run first (team size limits, then the
-  `qlx_enforceMappool` pool). Next comes mymaps' map-vote rewrite. Auto-pass (`qlx_votepass`) is
-  armed only for the vote that actually starts: the reissued vote when a rewrite happened.
-* `!cointoss` names the home team from `qlx_mverify_redTeamName`, which quakepub's own `!mv` writes.
+* With `qlx_enforceMappool 1`, a map or factory outside the pool is rejected, and an empty
+  `/callvote map` lists the pool. If the pool file can't be read, votes aren't enforced, as in
+  essentials.
+* With `qlx_mymaps_vote_enable 1`, a map vote without a factory is reissued with the resolved
+  factory.
 
-**Runtimes.** quakepub imports `minqlxtended` when it's installed and falls back to classic
-`minqlx`. Game actions such as shuffle, pause, switch and slap use `Game` when it has them, and
-otherwise the classic `Plugin` wrappers. Cvar reads that need a default work with classic minqlx's
-`get_cvar`, which takes no default argument. The `iouonegirl.py` superclass must match the
-runtime. minqlxtended servers need this repo's `iouonegirl.py`. On classic minqlx, upstream's copy
-is downloaded automatically if it's missing.
+In both cases the original vote returns STOP_ALL, so essentials never sees it. The reissued vote then
+goes through essentials' hook normally, including its automatic vote passing. All other votes
+(`teamsize`, `kick`, `shuffle`, ...) go untouched to essentials / myessentials.
 
-**Switching a server to quakepub:**
+**Map pool.** One parser reads `sv_mapPoolFile` (fs_homepath/baseq3, then fs_basepath/baseq3, or an
+absolute path) and re-reads it whenever the file changes, with no reload needed. `!map`, `!mappool`
+and vote enforcement all use it, and factories are matched case-insensitively.
 
-1. Copy `quakepub.py` into the plugins folder, next to `iouonegirl.py`.
-2. In `qlx_plugins`, replace `myessentials` (or `essentials`), `mymaps` and `mverify` with
-   `quakepub`. For example, `set qlx_plugins "plugin_manager, quakepub, ..."`. Keep `fragdex`
-   loaded if you use linked alts.
-3. Restart the server. To switch without a restart, run `!load quakepub` as the owner.
-   About 3 seconds after loading, quakepub unloads `essentials`, `myessentials`, `mymaps` and
-   `mverify` if any of them is still loaded, so no command is ever answered twice.
+* `!map` with `qlx_enforceMappool 1` refuses a map that isn't in the pool, and a factory the pool
+  doesn't list for that map. With no factory given, it uses the map's first pool factory. If the
+  pool can't be read, `!map` is blocked.
+* Otherwise, with `qlx_mymaps_enable 1`, the factory is the explicit one, else the pool's, else
+  `qlx_defaultFactory`, else the current one. With `qlx_mymaps_enable 0`, `!map` behaves like stock
+  essentials' `!map`.
 
-To go back, put the old plugin names in `qlx_plugins` and remove `quakepub`.
+**Runtimes.** quakepub imports `minqlxtended` when it's installed and falls back to classic `minqlx`.
+It subclasses the framework's own `Plugin`, so it needs no other plugin file (no `iouonegirl.py`).
+Cvar reads with a default also work with classic minqlx's `get_cvar`, which takes no default
+argument.
 
-`!v_quakepub` replies `Currently using Kr3m's quakepub plugin version 1.1.2.` It credits quakepub's
-author and makes no network request. The `iouonegirl.py` superclass is only a dependency.
+**Server config:**
+
+```
+set qlx_plugins "plugin_manager, myessentials, quakepub, fragdex, ..."
+```
+
+1. Copy `quakepub.py` into the plugins folder. Keep `essentials` or `myessentials`, and keep
+   `fragdex` if you use linked alts.
+2. Remove `mymaps` and `mverify` from `qlx_plugins`. They register `!map` and `!mverify` too.
+3. Restart, or `!unload mymaps`, `!unload mverify`, then `!load quakepub` (or `!reload quakepub`).
+
+All cvar names are unchanged: `qlx_enforceMappool`, `qlx_mymaps_*`, `qlx_defaultFactory` and
+`qlx_mverify_*`. The `mverify` features are described in the
+[mverify section](#mverifypy--tournament-match-roster-verification-and-team-correction) above and in
+[`docs/mverify.md`](docs/mverify.md).
+
+`!v_quakepub` replies `Currently using Kr3m's quakepub plugin version 2.0.0.`
+
+### myessentials.py
+
+`myessentials.py` is upstream's stock myessentials (iouonegirl's essentials with name-or-ID
+targeting), `VERSION = "v0.11.2"`. Its `!cointoss` is the plain one; quakepub's overrides it. The
+only changes from upstream v0.11.1 are minqlxtended fixes:
+
+* shuffle, pause, slap, slay, switch, lock, unlock, allready and abort go through `self.game`;
+* a bare client ID 0-63 is resolved before name matching;
+* `!help` uses `plugins_version()`.
+
+### !cointoss / !coinflip (quakepub)
 
 | Command | Permission | Description |
 |---|---|---|

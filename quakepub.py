@@ -1,10 +1,9 @@
-# quakepub - tournament essentials for QuakePub servers.
+# quakepub - tournament add-ons for QuakePub servers (minqlx and minqlxtended).
 # Author: Kr3m
 #
-# Derived from minqlx's essentials plugin, Copyright (C) 2015 Mino <mino@minomino.org>, by way of
-# the myessentials variant (iouonegirl's name-or-ID extension). Modified by Kr3m: merged mymaps and mverify, added minqlx /
-# minqlxtended dual-runtime support, the home-team !cointoss / !coinflip and !map pool
-# enforcement.
+# The map pool parsing and !mappool output are derived from minqlx's essentials plugin,
+# Copyright (C) 2015 Mino <mino@minomino.org>. The map-vote factory rewrite comes from mymaps, and
+# the match verification from mverify (both by Kr3m).
 
 # This file is part of minqlxtended.
 
@@ -21,105 +20,83 @@
 # You should have received a copy of the GNU General Public License
 # along with minqlxtended. If not, see <http://www.gnu.org/licenses/>.
 
-"""quakepub - tournament essentials for QuakePub servers (minqlx and minqlxtended).
+"""quakepub - tournament add-ons that run ALONGSIDE essentials / myessentials.
 
-One plugin replaces four. Load quakepub INSTEAD of them; about 3 seconds after it loads it
-unloads whichever of them is still loaded (REPLACED_PLUGINS):
+quakepub replaces mymaps and mverify (do not load those with it). It does NOT replace essentials
+or myessentials: load one of them as well for the general admin commands. quakepub never unloads
+another plugin.
 
-    essentials / myessentials   every myessentials command, hook, cvar and helper, plus
-                                !coinflip as an alias of the home-team !cointoss.
-    mymaps                      map-pool-aware !map / !changemap and native map-vote factory
-                                rewriting (qlx_mymaps_enable, qlx_mymaps_vote_enable,
-                                qlx_defaultFactory).
-    mverify                     !mverify / !mv: list upcoming tournament matches, or verify the
-                                server against a match roster, correct the teams and publish
-                                the team names (qlx_mverify_* cvars).
+Overrides. quakepub registers the commands it shares with essentials / myessentials at the
+HIGHEST priority (they use NORMAL), and every one of its handlers ends with STOP_ALL, usage
+errors included. The dispatcher stops at the first STOP_ALL, so the essentials copy never runs
+and never replies a second time, whatever the order in qlx_plugins:
 
-Every cvar keeps the name it had in the plugin it came from, so server configs, other plugins
-and Redis data carry over unchanged.
+    !cointoss (+ !coinflip)                  home-team coin toss
+    !map / !changemap                        map-pool-aware map change
+    !mappool / !maps / !maplist              the enforced map pool
 
-Runtime: imports minqlxtended when present and falls back to classic minqlx (the dual-runtime
-shim below). The iouonegirl superclass must match the runtime: minqlxtended servers use the
-iouonegirl.py in this repo, classic minqlx servers use upstream dsverdlo/minqlx-plugins'
-iouonegirl.py (downloaded automatically on minqlx when it is missing).
+The vote_called hook is HIGHEST too. It answers only map votes: it rejects a map or factory the
+pool does not allow, or reissues a factory-less map vote with the resolved factory. Either way
+it returns STOP_ALL, so essentials never sees the original vote. The reissued vote then passes
+through every vote_called hook again: essentials' checks, and its automatic vote passing. All
+other votes (teamsize, kick, shuffle ...) are left to essentials / myessentials.
 
---------------------------------------------------------------------------------------------
-!cointoss / !coinflip (permission 1)
---------------------------------------------------------------------------------------------
-Home-team coin toss. Only a player on red (home = team1 in !mverify) may flip, and must call
-it: !coinflip heads|tails. Blue is told only the home team can flip; anyone else is told
-someone on <home> must flip. <home> comes from qlx_mverify_redTeamName, then this plugin's
-red_team_name, then a still-loaded mverify plugin's red_team_name, then "Red Team".
+Runtime: imports minqlxtended when present, otherwise classic minqlx (the dual-runtime shim
+below). quakepub subclasses the framework's own Plugin and needs no other plugin file.
 
 --------------------------------------------------------------------------------------------
-!map / !changemap <mapname> [factory] (permission 2, priority HIGHEST) - from mymaps
+!cointoss / !coinflip [heads|tails] (permission 1)
 --------------------------------------------------------------------------------------------
-Enabled (qlx_mymaps_enable 1):
-  1) An explicit [factory] wins.
-  2) Else the map's factory from sv_mapPoolFile (fs_homepath/baseq3, then fs_basepath/baseq3;
-     absolute paths allowed; parsed pools are cached by path + stat fingerprint).
-  3) Else nonblank qlx_defaultFactory.
-  4) Else the currently running factory.
-  5) Else log an error, tell the caller and load nothing.
-Disabled: stock essentials behavior, change_map(msg[1], msg[2] if given else None).
-
-Native map votes (qlx_mymaps_vote_enable 1): a /callvote map <name> (or /callvote <name> for a
-pool map, or an installed map on minqlxtended) without a factory is reissued as
-"callvote map <name> <factory>" with the factory resolved as above, and the original attempt is
-blocked. g_voteFlags bit 8 (factory votes disallowed) skips rewriting. A rejected rewrite
-replays the original vote once. client_command delivery alone is not acceptance: a new active
-vote is what counts.
-
-vote_called order: the myessentials checks run first (team size limits, then the
-qlx_enforceMappool map pool), then the map-vote rewrite, then auto-pass (qlx_votepass) is armed
-for the vote that actually stands - the reissued one when a rewrite happened.
+Only a player on red (home = team1 in !mverify) may flip, and must call it. Blue is told only
+the home team can flip; anyone else is told someone on <home> must flip. <home> comes from
+qlx_mverify_redTeamName, then this plugin's red_team_name, then a still-loaded legacy mverify
+plugin's red_team_name, then "Red Team".
 
 --------------------------------------------------------------------------------------------
-!mverify / !mv [<match_id>] (permission 2) - from mverify
+!map / !changemap <mapname> [factory] (permission 2)
 --------------------------------------------------------------------------------------------
-The roster comes from the tournament site's match API::
+qlx_enforceMappool 1: a map not in the pool, or a factory the pool does not list for it, is
+refused. No factory means the map's first pool factory. An unreadable pool blocks !map.
+Otherwise, with qlx_mymaps_enable 1 the factory is resolved as: explicit [factory] > pool >
+nonblank qlx_defaultFactory > current factory (else refuse). With qlx_mymaps_enable 0, !map
+behaves like stock essentials' !map.
 
-    GET <qlx_mverify_apiUrl>/api/v1/match/<match_id>
-    -> {"id": 4, "team1_players": ["7656119..."], "team2_players": ["7656119..."],
-        "team1_name": "Sloppy Snowjobs", "team2_name": "Ctrl Alt Defrost"}
+The pool is sv_mapPoolFile, looked up in fs_homepath/baseq3, then fs_basepath/baseq3 (absolute
+paths allowed). It is re-read whenever the file's stat fingerprint changes, with no reload needed.
 
-Fixed contract: team1 is ALWAYS red, team2 is ALWAYS blue. Every verify moves rostered players
-who are on red/blue but on the wrong colour to their colour at any team size: misplaced pairs
-are swapped with Player.switch(), the rest moved with put(), each player re-resolved and their
-team re-read right before the move. Spectators, unrostered players and SteamIDs in both rosters
-are never moved, only reported. The report is taken from a fresh snapshot after the moves.
+--------------------------------------------------------------------------------------------
+Native map votes (vote_called)
+--------------------------------------------------------------------------------------------
+qlx_enforceMappool 1: /callvote map <map> [factory] is rejected for a map or factory outside
+the pool. An empty "/callvote map" lists the pool. Votes are not enforced when the pool cannot be
+read, as in essentials. qlx_mymaps_vote_enable 1: a factory-less map vote (or /callvote <map> for
+a pool map, or an installed map on minqlxtended) is reissued as "callvote map <map> <factory>".
+g_voteFlags bit 8 skips the rewrite. A rejected rewrite replays the original vote once.
 
-Fragdex linked alts (qlx_fragdexUrl / qlx_fragdexKey, owned by fragdex.py, only read here): a
-red/blue player who is not rostered but is linked to a rostered SteamID counts as (and is moved
-as) that rostered entry. Lookups are cached FRAGDEX_CACHE_TTL seconds; if Fragdex is
-unreachable the check falls back to roster-only and says so.
+--------------------------------------------------------------------------------------------
+!mverify / !mv [<match_id>] (permission 2)
+--------------------------------------------------------------------------------------------
+Bare: lists upcoming matches (GET <qlx_mverify_apiUrl>/api/v1/match, at most MAX_LISTED).
+With an ID: fetches GET <apiUrl>/api/v1/match/<id> and checks red/blue against the rosters.
+team1 is ALWAYS red and team2 ALWAYS blue. Misplaced rostered players are moved, at any team
+size: pairs with Player.switch(), the rest with put(), each re-checked right before the move.
+Spectators, unrostered players and SteamIDs in both rosters are never moved. Fragdex-linked
+alts count as their rostered primary (qlx_fragdexUrl / qlx_fragdexKey, owned by fragdex.py). Sets
+cg_redTeamName / cg_blueTeamName, and publishes qlx_mverify_redTeamName / qlx_mverify_blueTeamName
+and red_team_name / blue_team_name for !cointoss. HTTP runs on a worker thread; chat, cvars and
+moves happen on the game thread.
 
-Team names: cg_redTeamName / cg_blueTeamName are set from team1_name / team2_name, and every
-successful fetch publishes qlx_mverify_redTeamName / qlx_mverify_blueTeamName plus the instance
-attributes red_team_name / blue_team_name (cleared when the match has no names, unchanged on a
-fetch error). !cointoss reads the home name from there.
-
-Bare !mverify lists upcoming matches (GET <apiUrl>/api/v1/match, at most MAX_LISTED, colour
-codes kept). All HTTP runs on a worker thread (@ql.thread); chat, cvars and moves happen back
-on the game thread (@ql.next_frame).
-
-Cvars: qlx_mverify_enable "1", qlx_mverify_apiUrl "" (bare host gets https://, a pasted
-/api/v1/match suffix is stripped), qlx_mverify_timeout "5" (clamped 1-30),
+Cvars: qlx_enforceMappool "0", qlx_mymaps_enable "1", qlx_mymaps_vote_enable "1",
+qlx_defaultFactory "", qlx_mverify_enable "1", qlx_mverify_apiUrl "", qlx_mverify_timeout "5",
 qlx_mverify_redTeamName / qlx_mverify_blueTeamName "" (written by !mverify).
+
+!v_quakepub reports the version and author.
 """
 
-# The plugin subclasses iouonegirlPlugin (iouonegirl.py) only as a runtime dependency: it supplies
-# name-or-ID player lookup and the !v_<plugin> command hook. quakepub reports its own version and
-# author (see iouonegirlplugin_check_version below).
-
-import datetime
-import importlib
-import itertools
 import os
 import re
 import time
 import urllib.parse
-from collections import deque
 from random import randint
 
 import requests
@@ -133,35 +110,26 @@ except ModuleNotFoundError as _exc:
     import minqlx as ql
 
     RUNTIME = "minqlx"
-    STOP = ql.RET_STOP
-    STOP_EVENT = ql.RET_STOP_EVENT
     STOP_ALL = ql.RET_STOP_ALL
     USAGE = ql.RET_USAGE
-    PRI_LOW = ql.PRI_LOW
     HIGHEST = ql.PRI_HIGHEST
 else:
     RUNTIME = "minqlxtended"
-    STOP = ql.Return.STOP
-    STOP_EVENT = ql.Return.STOP_EVENT
     STOP_ALL = ql.Return.STOP_ALL
     USAGE = ql.Return.USAGE
-    PRI_LOW = ql.Priority.LOW
     HIGHEST = ql.Priority.HIGHEST
 
-ql_database = importlib.import_module(ql.__name__ + ".database")
+VERSION = "2.0.0"
+AUTHOR = "^1K^7r3m"  # shown by !v_quakepub
 
-VERSION = "1.1.2"
-AUTHOR = "^1K^7r3m"  # shown by !v_quakepub / !versions
-
-DATETIME_FORMAT = "%Y-%m-%d %H:%M:%S"
-TIME_FORMAT = "%H:%M:%S"
 DEFAULT_HOME_TEAM = "Red Team"  # !cointoss home team name until !mverify publishes one
 COIN_CALLS = ("heads", "tails")
 COIN_COMMANDS = ("cointoss", "coinflip")  # both names run the same home-team coin toss
-
-# Plugins quakepub replaces. Each registers the same commands, hooks or cvars, so none of them
-# may run alongside it.
-REPLACED_PLUGINS = ("essentials", "myessentials", "mymaps", "mverify")
+MAP_COMMANDS = ("map", "changemap")
+MAP_USAGE = "<mapname> [factory]"
+MAPPOOL_COMMANDS = ("mappool", "maps", "maplist")
+# Commands essentials / myessentials also register; quakepub takes them over (HIGHEST + STOP_ALL).
+OVERRIDDEN_COMMANDS = ("cointoss",) + MAP_COMMANDS + MAPPOOL_COMMANDS
 
 # ---- mverify constants ---------------------------------------------------------------------
 MAX_MATCH_ID = 4294967295
@@ -182,27 +150,6 @@ def _text(value):
     """Chat-safe text: the QL client treats % as a format code, so swap in a full-width ％."""
     return str(value).replace("%", "％")
 
-
-# This code makes sure the required superclass is loaded automatically. The upstream copy
-# imports classic minqlx, so it is only downloaded on that runtime; on minqlxtended the
-# repo's own iouonegirl.py must be installed next to this plugin.
-try:
-    from .iouonegirl import iouonegirlPlugin
-except Exception as _import_error:  # noqa: BLE001 - missing or wrong-runtime superclass
-    try:
-        if RUNTIME != "minqlx":
-            raise RuntimeError("install this repo's iouonegirl.py next to quakepub.py "
-                               "({})".format(_import_error)) from None
-        abs_file_path = os.path.join(os.path.dirname(__file__), "iouonegirl.py")
-        res = requests.get("https://raw.githubusercontent.com/dsverdlo/minqlx-plugins/master/iouonegirl.py")
-        if res.status_code != requests.codes.ok:
-            raise RuntimeError("HTTP {}".format(res.status_code))
-        with open(abs_file_path, "a+") as f:
-            f.write(res.text)
-        from .iouonegirl import iouonegirlPlugin
-    except Exception as e:
-        ql.CHAT_CHANNEL.reply("^1quakepub^7: could not load its iouonegirl.py dependency: {}".format(_text(e)))
-        raise
 
 try:
     # Reuse fragdex.py's URL normalizer when the plugin is importable.
@@ -482,105 +429,48 @@ def plan_moves(s):
 #                                         the plugin
 # ============================================================================================
 
-class quakepub(iouonegirlPlugin):
-    database = ql_database.Redis
-
+class quakepub(ql.Plugin):
     def __init__(self):
-        super().__init__(self.__class__.__name__, VERSION)
+        super().__init__()
 
-        self.unload_essentials()
+        # Map votes only; HIGHEST so a rejected or rewritten vote never reaches essentials.
+        self.add_hook("vote_called", self.handle_vote_called, priority=HIGHEST)
 
-        self.add_hook("player_connect", self.handle_player_connect)
-        self.add_hook("player_disconnect", self.handle_player_disconnect)
-        self.add_hook("vote_called", self.handle_vote_called)
-        self.add_hook("command", self.handle_command, priority=PRI_LOW)
-        self.add_command("id", self.cmd_id, 1, usage="[part_of_name] ...")
-        self.add_command("players", self.cmd_players, 1)
-        self.add_command(("disconnects", "dcs"), self.cmd_disconnects, 1)
-        self.add_command(("commands", "cmds"), self.cmd_commands, 2)
-        self.add_command("shuffle", self.cmd_shuffle, 1)
-        self.add_command(("pause", "timeout"), self.cmd_pause, 1)
-        self.add_command(("unpause", "timein"), self.cmd_unpause, 1)
-        self.add_command("slap", self.cmd_slap, 2, usage="<id> [damage]")
-        self.add_command("slay", self.cmd_slay, 2, usage="<id>")
-        self.add_command("sounds", self.cmd_enable_sounds, usage="<0/1>")
-        self.add_command("sound", self.cmd_sound, 1, usage="<path>")
-        self.add_command("music", self.cmd_music, 1, usage="<path>")
-        self.add_command("stopsound", self.cmd_stopsound, 1)
-        self.add_command("stopmusic", self.cmd_stopmusic, 1)
-        self.add_command("kick", self.cmd_kick, 2, usage="<id>")
-        self.add_command(("kickban", "tempban"), self.cmd_kickban, 2, usage="<id>")
-        self.add_command("yes", self.cmd_yes, 2)
-        self.add_command("no", self.cmd_no, 2)
-        self.add_command("random", self.cmd_random, 1, usage="<limit>")
-        self.add_command(COIN_COMMANDS, self.cmd_cointoss, 1)
-        self.add_command("switch", self.cmd_switch, 1, usage="<id> <id>")
-        self.add_command("red", self.cmd_red, 1, usage="<id>")
-        self.add_command("blue", self.cmd_blue, 1, usage="<id>")
-        self.add_command(("spectate", "spec", "spectator"), self.cmd_spectate, 1, usage="<id>")
-        self.add_command("free", self.cmd_free, 1, usage="<id>")
-        self.add_command("addmod", self.cmd_addmod, 5, usage="<id>")
-        self.add_command("addadmin", self.cmd_addadmin, 5, usage="<id>")
-        self.add_command("demote", self.cmd_demote, 5, usage="<id>")
-        self.add_command("mute", self.cmd_mute, 1, usage="<id>")
-        self.add_command("unmute", self.cmd_unmute, 1, usage="<id>")
-        self.add_command("lock", self.cmd_lock, 1, usage="[team]")
-        self.add_command("unlock", self.cmd_unlock, 1, usage="[team]")
-        self.add_command("allready", self.cmd_allready, 2)
-        self.add_command("abort", self.cmd_abort, 2)
-        # From mymaps: map-pool-aware !map. HIGHEST so it wins over any other !map handler, and
-        # it returns STOP_ALL after handling. Permission 2 matches essentials' !map.
-        self.add_command(("map", "changemap"), self.cmd_map, permission=2,
-                         priority=HIGHEST, usage="<mapname> [factory]")
-        self.add_command(("help", "about", "version"), self.cmd_help)
-        self.add_command("db", self.cmd_db, 5, usage="<key> [value]")
-        self.add_command("seen", self.cmd_seen, usage="<steam_id>")
-        self.add_command("time", self.cmd_time, usage="[timezone_offset]")
-        self.add_command(("teamsize", "ts"), self.cmd_teamsize, 2, usage="<size>")
-        self.add_command("rcon", self.cmd_rcon, 5)
-        self.add_command(("mappool", "maps", "maplist"), self.cmd_mappool, client_cmd_perm=0)
-        # From mverify: permission 2 because every call makes an outbound HTTP request and the
-        # <match_id> form moves players.
+        # Overrides of essentials / myessentials commands: HIGHEST, and every handler ends
+        # with STOP_ALL, so their copies never run.
+        self.add_command(COIN_COMMANDS, self.cmd_cointoss, permission=1, priority=HIGHEST,
+                         usage="heads|tails")
+        self.add_command(MAP_COMMANDS, self.cmd_map, permission=2, priority=HIGHEST, usage=MAP_USAGE)
+        self.add_command(MAPPOOL_COMMANDS, self.cmd_mappool, priority=HIGHEST, client_cmd_perm=0)
+
+        # quakepub's own commands. mverify is permission 2: every call makes an outbound HTTP
+        # request and the <match_id> form moves players.
         self.add_command(("mverify", "mv"), self.cmd_mverify, permission=2, usage="[<match_id>]")
+        self.add_command("v_quakepub", self.cmd_version)
 
-        # Cvars (myessentials).
-        self.set_cvar_once("qlx_votepass", "1")
-        self.set_cvar_limit_once("qlx_votepassThreshold", "0.33", "0", "1")
-        self.set_cvar_once("qlx_teamsizeMinimum", "1")
-        self.set_cvar_once("qlx_teamsizeMaximum", "8")
+        # Map pool enforcement. essentials / myessentials register the same cvar; set_cvar_once
+        # keeps whichever value is already there.
         self.set_cvar_once("qlx_enforceMappool", "0")
-        # Cvars (mymaps). Toggles and the default factory are read live.
+        # From mymaps. Toggles and the default factory are read live.
         self.set_cvar_once("qlx_mymaps_enable", "1")
         self.set_cvar_once("qlx_mymaps_vote_enable", "1")
         self.set_cvar_once("qlx_defaultFactory", "")
-        # Cvars (mverify). Read live on every command, so changing one needs no reload.
+        # From mverify. Read live on every command, so changing one needs no reload.
         self.set_cvar_once("qlx_mverify_enable", "1")
         self.set_cvar_once("qlx_mverify_apiUrl", "")
         self.set_cvar_once("qlx_mverify_timeout", "5")
-        # Shared with !cointoss (and any other plugin): the home (red, team1) and away (blue,
-        # team2) names of the last match fetched by !mverify. "" = unknown / no name.
+        # Shared with !cointoss and other plugins: the home (red, team1) and away (blue, team2)
+        # names of the last match fetched by !mverify. "" = unknown / no name.
         # qlx_fragdexUrl / qlx_fragdexKey are deliberately NOT set here: fragdex.py owns them.
         self.set_cvar_once("qlx_mverify_redTeamName", "")
         self.set_cvar_once("qlx_mverify_blueTeamName", "")
 
-        # Vote counter. We use this to avoid automatically passing votes we shouldn't.
-        self.vote_count = itertools.count()
-        self.last_vote = 0
-
-        # A short history of recently executed commands.
-        self.recent_cmds = deque(maxlen=11)
-        # A short history of recently disconnected players.
-        self.recent_dcs = deque(maxlen=10)
-
-        # Map voting stuff (qlx_enforceMappool). fs_homepath takes precedence.
-        self.mappool = self.load_mappool()
-
-        # mymaps: in-memory map pool cache for !map / vote factory resolution, invalidated by
-        # path or stat changes, and the reissued-vote recursion guard.
+        # Map pool cache (sv_mapPoolFile), invalidated by path or stat changes, and the
+        # reissued-vote recursion guard.
         self._cached_pool_path = None
         self._cached_pool_stamp = None
-        self._cached_pool_data = None
-        self._cached_pool_factories = None  # map -> every factory the pool lists, for !map enforcement
+        self._cached_pool_data = None       # map -> the factory !map / vote resolution uses
+        self._cached_pool_factories = None  # map -> every factory the pool lists (enforcement)
         self._reissuing_vote = False
 
         # mverify: last published team names, Fragdex linked-account cache and warnings.
@@ -588,30 +478,6 @@ class quakepub(iouonegirlPlugin):
         self.blue_team_name = ""
         self._fdx_cache = {}      # steam_id -> (expires_at, [linked steam_ids]); worker threads only
         self._fdx_warned = set()  # one-time configuration warnings already logged
-
-    def version_message(self):
-        """The !v_quakepub line: quakepub's own author and version, never the superclass's."""
-        return "^7Currently using {}^7's ^6{}^7 plugin version ^6{}^7.".format(AUTHOR, self.__class__.__name__, VERSION)
-
-    def iouonegirlplugin_check_version(self, player=None, channel=None):
-        """Replaces iouonegirlPlugin's version check, which !v_quakepub, !versions and the
-        admin-connect hook call. The inherited one looked quakepub up in iouonegirl's GitHub repo
-        (always a 404, plus a needless network request), then credited iouonegirl. This one makes
-        no request and credits the actual author. It has no auto-update path: quakepub is not
-        published there."""
-        if channel:
-            channel.reply(self.version_message())
-        elif player:
-            player.tell(self.version_message())
-
-    @ql.delay(3)
-    def unload_essentials(self):
-        # Unload every plugin quakepub replaces; one that is not loaded raises, which is fine.
-        for name in REPLACED_PLUGINS:
-            try:
-                ql.unload_plugin(name)
-            except Exception:
-                pass
 
     # ---- runtime compatibility -------------------------------------------------------------
 
@@ -624,386 +490,25 @@ class quakepub(iouonegirlPlugin):
             return default
         return default if value is None else value
 
-    def _game_action(self, name, *args):
-        """Run a game action that minqlxtended keeps on Game and classic minqlx (partly) keeps on
-        Plugin: shuffle, pause, unpause, slap, slay, switch, lock, unlock, allready, abort."""
-        game = self.game
-        action = getattr(game, name, None) if game is not None else None
-        if not callable(action):
-            action = getattr(self, name, None)
-        if not callable(action):
-            raise AttributeError("no {} action on this runtime ({})".format(name, RUNTIME))
-        return action(*args)
-
-    def _force_vote(self, pass_it):
-        force = getattr(self, "force_vote", None) or ql.force_vote
-        return force(pass_it)
-
-    def find_by_name_or_id(self, player, target):
-        # legacy: a bare integer is a client ID and resolves before any name matching,
-        # like stock essentials. The iouonegirl resolver merges the ID hit into the
-        # name-substring matches and then bails out as "ambiguous", so "!switch 1 3"
-        # listed alternatives (e.g. "Kr3m" also contains "3") instead of acting.
-        if target.isdigit() and 0 <= int(target) < 64:
-            try:
-                return self.player(int(target))
-            except ql.NonexistentPlayerError:
-                # Empty slot: fall back to the superclass' name/substring behavior.
-                matches = []
-                for p in self.find_player(target):
-                    if p not in matches:
-                        matches.append(p)
-                if not matches:
-                    player.tell("Sorry, but no players matched your tokens: {}.".format(target))
-                    return None
-                if len(matches) > 1:
-                    player.tell("A total of ^6{}^7 players matched for {}:".format(len(matches), target))
-                    out = ""
-                    for p in matches:
-                        out += "  {}^6:^7 {}\n".format(p.id, p.name)
-                    player.tell(out[:-1])
-                    return None
-                return matches.pop()
-
-        # Names, partial names and the id:X syntax keep the superclass behavior,
-        # including the "A total of N players matched" disambiguation.
-        try:
-            return super().find_by_name_or_id(player, target)
-        except ql.NonexistentPlayerError:
-            # COMPAT: minqlxtended's Plugin.player() raises NonexistentPlayerError for
-            # an empty client slot, but the superclass only expects ValueError there.
-            player.tell("Sorry, but no players matched your tokens: {}.".format(target))
-            return None
-
-    # ---- hooks -----------------------------------------------------------------------------
-
-    def handle_player_connect(self, player, is_bot):
-        self.update_player(player)
-
-    def handle_player_disconnect(self, player, reason):
-        self.recent_dcs.appendleft((player, time.time()))
-        self.update_seen_player(player)
-
-    def handle_vote_called(self, caller, vote, args):
-        # 1) myessentials rules: team size limits and the enforced map pool.
-        if self._enforce_vote_rules(caller, vote, args) == STOP_ALL:
-            return STOP_ALL
-        # 2) mymaps: reissue a factory-less map vote with the resolved factory. The original
-        #    attempt is then blocked; the reissued (or replayed) vote came through this hook on
-        #    its own and armed auto-pass there, so it is not armed again for the blocked one.
-        if self._rewrite_map_vote(caller, vote, args) == STOP_ALL:
-            return STOP_ALL
-        # 3) myessentials automatic vote passing.
-        self._arm_votepass()
-
-    def _enforce_vote_rules(self, caller, vote, args):
-        # Enforce teamsizes.
-        if vote.lower() == "teamsize":
-            try:
-                args = int(args)
-            except ValueError:
-                return
-
-            if args > self.get_cvar("qlx_teamsizeMaximum", int):
-                if caller:
-                    caller.tell("The team size is larger than what the server allows.")
-                return STOP_ALL
-            elif args < self.get_cvar("qlx_teamsizeMinimum", int):
-                if caller:
-                    caller.tell("The team size is smaller than what the server allows.")
-                return STOP_ALL
-
-        # Enforce map pool.
-        if vote.lower() == "map" and self.mappool and self.get_cvar("qlx_enforceMappool", bool):
-            split_args = args.split()
-            if len(split_args) == 0:
-                if caller:
-                    caller.tell("Available maps and factories:")
-                    self.tell_mappool(caller, indent=2)
-                return STOP_ALL
-
-            map_name = split_args[0].lower()
-            # Validate explicit factories only; the map-vote rewrite or native QL resolves
-            # omitted ones (and the rewritten vote comes back through here with a factory).
-            factory = split_args[1] if len(split_args) > 1 else None
-            if map_name in self.mappool:
-                if factory and factory not in self.mappool[map_name]:
-                    if caller:
-                        caller.tell("This factory is not allowed on that map. Use {}mappool to see available options."
-                                    .format(self.get_cvar("qlx_commandPrefix")))
-                    return STOP_ALL
-            else:
-                if caller:
-                    caller.tell("This map is not allowed. Use {}mappool to see available options."
-                                .format(self.get_cvar("qlx_commandPrefix")))
-                return STOP_ALL
-
-    def _arm_votepass(self):
-        if self.get_cvar("qlx_votepass", bool):
-            self.last_vote = next(self.vote_count)
-            self.force(self.get_cvar("qlx_votepassThreshold", float), self.last_vote)
-
-    def handle_command(self, caller, command, args):
-        self.recent_cmds.appendleft((caller, command, args))
-
-    # ---- myessentials commands -------------------------------------------------------------
-
-    def cmd_id(self, player, msg, channel):
-        """What you'll usually call before a lot of the other commands.
-        You give it parts of people's names and it replies with a list
-        of players that matched it. It ignores colors.
-
-        Ex.: ``!id min cool`` would list all players with those two
-        tokens in their name. "Mino", "COOLLER" and "^5I A^2M MI^6NO"
-        would all be possible candidates.
-
-        You can always do /players in the console, but this can save you
-        some time if you're only looking for a player or two, especially
-        since it can be done from chat too.
-
-        """
-        def list_alternatives(players, indent=2):
-            out = ""
-            for p in players:
-                out += " " * indent
-                out += "{}^6:^7 {}\n".format(p.id, p.name)
-            player.tell(out[:-1])
-
-        player_list = self.players()
-        if not player_list:
-            player.tell("There are no players connected at the moment.")
-        elif len(msg) == 1:
-            player.tell("All connected players:")
-            list_alternatives(player_list)
-        else:
-            players = []
-            for name in msg[1:]:
-                for p in self.find_player(name):
-                    if p not in players:
-                        players.append(p)
-            if players:
-                player.tell("A total of ^6{}^7 players matched:".format(len(players)))
-                list_alternatives(players)
-            else:
-                player.tell("Sorry, but no players matched your tokens.")
-
-        # We reply directly to the player, so no need to let the event pass.
+    @staticmethod
+    def _reply_usage(msg, channel, usage):
+        """Reply the usage line ourselves and stop: returning USAGE would let the dispatcher go on
+        to essentials' handler of the same command, which would answer a second time."""
+        name = (msg[0] if msg else "").strip().lower()
+        channel.reply("^7Usage: ^6{} {}".format(_text(name), usage))
         return STOP_ALL
 
-    def cmd_players(self, player, msg, channel):
-        """A command that mimics the output of the "players" console command."""
-        players = self.players()
-        if not len(players):
-            player.tell("There are no players connected at the moment.")
-            return STOP_ALL
+    # ---- version ---------------------------------------------------------------------------
 
-        res = "{:^} | {:^17} | {:^15} | {:^}\n".format("ID", "SteamID64", "IP Address", "Name")
-        for p in players:
-            res += "{:2} | {:17} | {:15} | {}\n".format(p.id, p.steam_id, p.ip, p)
+    def version_message(self):
+        """The !v_quakepub line: quakepub's own author and version."""
+        return "^7Currently using {}^7's ^6{}^7 plugin version ^6{}^7.".format(AUTHOR, self.__class__.__name__, VERSION)
 
-        player.tell(res)
+    def cmd_version(self, player, msg, channel):
+        channel.reply(self.version_message())
         return STOP_ALL
 
-    def cmd_disconnects(self, player, msg, channel):
-        if len(self.recent_dcs) == 0:
-            player.tell("No players have disconnected yet.")
-        else:
-            player.tell("The most recent ^6{}^7 player disconnects:".format(len(self.recent_dcs)))
-            for x in self.recent_dcs:
-                p, t = x
-                player.tell("  {} ({}): ^6{}^7 seconds ago".format(p.name, p.steam_id, round(time.time() - t)))
-
-        return STOP_ALL
-
-    def cmd_commands(self, player, msg, channel):
-        if len(self.recent_cmds) == 1:
-            player.tell("No commands have been recorded yet.")
-        else:
-            player.tell("The most recent ^6{}^7 commands executed:".format(len(self.recent_cmds) - 1))
-            for cmd in list(self.recent_cmds)[1:]:
-                player.tell("  {} executed: {}".format(cmd[0].name, cmd[2]))
-
-        return STOP_ALL
-
-    # COMPAT: minqlxtended removed the Plugin.shuffle/pause/unpause/slap/slay/switch/
-    # lock/unlock/allready/abort convenience wrappers that classic minqlx had; they now
-    # live on Game. _game_action uses Game when it has the action and falls back to the
-    # classic Plugin wrapper, so the same code runs on both runtimes.
-    def cmd_shuffle(self, player, msg, channel):
-        """Forces a shuffle instantly."""
-        self._game_action("shuffle")
-
-    def cmd_pause(self, player, msg, channel):
-        """Pauses the game."""
-        self._game_action("pause")
-
-    def cmd_unpause(self, player, msg, channel):
-        """Unpauses the game."""
-        self._game_action("unpause")
-
-    def cmd_slap(self, player, msg, channel):
-        """Slaps a player with optional damage."""
-        if len(msg) < 2:
-            return USAGE
-
-        target_player = self.find_by_name_or_id(player, msg[1])
-        if not target_player:
-            return STOP_EVENT
-
-        if len(msg) > 2:
-            try:
-                dmg = int(msg[2])
-            except ValueError:
-                player.tell("Invalid damage value.")
-                return STOP_EVENT
-        else:
-            dmg = 0
-
-        self._game_action("slap", target_player, dmg)
-        return STOP_EVENT
-
-    def cmd_slay(self, player, msg, channel):
-        """Kills a player instantly."""
-        if len(msg) < 2:
-            return USAGE
-
-        target_player = self.find_by_name_or_id(player, msg[1])
-        if not target_player:
-            return STOP_EVENT
-
-        self._game_action("slay", target_player)
-        return STOP_ALL
-
-    def cmd_enable_sounds(self, player, msg, channel):
-        flag = self.db.get_flag(player, "essentials:sounds_enabled", default=True)
-        self.db.set_flag(player, "essentials:sounds_enabled", not flag)
-
-        if flag:
-            player.tell("Sounds have been disabled. Use ^6{}sounds^7 to enable them again."
-                        .format(self.get_cvar("qlx_commandPrefix")))
-        else:
-            player.tell("Sounds have been enabled. Use ^6{}sounds^7 to disable them again."
-                        .format(self.get_cvar("qlx_commandPrefix")))
-
-        return STOP_ALL
-
-    def cmd_sound(self, player, msg, channel):
-        """Plays a sound for the those who have it enabled."""
-        if len(msg) < 2:
-            return USAGE
-
-        if not self.db.get_flag(player, "essentials:sounds_enabled", default=True):
-            player.tell("Sounds are disabled. Use ^6{}sounds^7 to enable them again."
-                        .format(self.get_cvar("qlx_commandPrefix")))
-            return STOP_ALL
-
-        # Play locally to validate.
-        if not self.play_sound(msg[1], player):
-            player.tell("Invalid sound.")
-            return STOP_ALL
-
-        # Play to all other players who haven't disabled sound
-        players = self.players()
-        players.remove(player)
-        for p in players:
-            if self.db.get_flag(p, "essentials:sounds_enabled", default=True):
-                self.play_sound(msg[1], p)
-
-        return STOP_ALL
-
-    def cmd_music(self, player, msg, channel):
-        """Plays music, but only for those with music volume on and the sounds flag on."""
-        if len(msg) < 2:
-            return USAGE
-
-        if not self.db.get_flag(player, "essentials:sounds_enabled", default=True):
-            player.tell("Sounds are disabled. Use ^6{}sounds^7 to enable them again."
-                        .format(self.get_cvar("qlx_commandPrefix")))
-            return STOP_ALL
-
-        # Play locally to validate.
-        if not self.play_music(msg[1], player):
-            player.tell("Invalid sound.")
-            return STOP_ALL
-
-        # Play to all other players who haven't disabled sounds.
-        players = self.players()
-        players.remove(player)
-        for p in players:
-            if self.db.get_flag(p, "essentials:sounds_enabled", default=True):
-                self.play_music(msg[1], p)
-
-        return STOP_ALL
-
-    def cmd_stopsound(self, player, msg, channel):
-        """Stops all sounds playing. Useful if someone plays one of those really long ones."""
-        if not self.db.get_flag(player, "essentials:sounds_enabled", default=True):
-            player.tell("Sounds are disabled. Use ^6{}sounds^7 to enable them again."
-                        .format(self.get_cvar("qlx_commandPrefix")))
-            return STOP_ALL
-
-        self.stop_sound()
-
-    def cmd_stopmusic(self, player, msg, channel):
-        """Stops any music playing."""
-        if not self.db.get_flag(player, "essentials:sounds_enabled", default=True):
-            player.tell("Sounds are disabled. Use ^6{}sounds^7 to enable them again."
-                        .format(self.get_cvar("qlx_commandPrefix")))
-            return STOP_ALL
-
-        self.stop_music()
-
-    def cmd_kick(self, player, msg, channel):
-        """Kicks a player. A reason can also be provided."""
-        if len(msg) < 2:
-            return USAGE
-
-        target_player = self.find_by_name_or_id(player, msg[1])
-        if not target_player:
-            return STOP_EVENT
-
-        if len(msg) > 2:
-            self.after_command(lambda: target_player.kick(" ".join(msg[2:])))
-        else:
-            self.after_command(lambda: target_player.kick())
-
-    def cmd_kickban(self, player, msg, channel):
-        """Kicks a player and prevent the player from joining for the remainder of the map."""
-        if len(msg) < 2:
-            return USAGE
-
-        target_player = self.find_by_name_or_id(player, msg[1])
-        if not target_player:
-            return STOP_EVENT
-
-        self.after_command(lambda: target_player.tempban())
-
-    def cmd_yes(self, player, msg, channel):
-        """Passes the current vote."""
-        if self.is_vote_active():
-            self._force_vote(True)
-        else:
-            channel.reply("There is no active vote!")
-
-    def cmd_no(self, player, msg, channel):
-        """Vetoes the current vote."""
-        if self.is_vote_active():
-            self._force_vote(False)
-        else:
-            channel.reply("There is no active vote!")
-
-    def cmd_random(self, player, msg, channel):
-        """Presents a random number in chat."""
-        if len(msg) < 2:
-            return USAGE
-
-        try:
-            n = randint(1, int(msg[1]))
-        except ValueError:
-            player.tell("Invalid upper limit. Use a positive integer.")
-            return STOP_ALL
-
-        channel.reply("^3Random number is: ^5{}".format(n))
+    # ---- !cointoss / !coinflip ---------------------------------------------------------------
 
     def _home_team_name(self):
         """The home (red, team1) team's display name, chat-safe.
@@ -1035,21 +540,21 @@ class quakepub(iouonegirlPlugin):
     def cmd_cointoss(self, player, msg, channel):
         """Home-team coin toss (!cointoss or !coinflip). Only a player on red (the home team,
         team1 in !mverify) may flip, and they must call it: !cointoss heads|tails. The result
-        says whether the call won."""
+        says whether the call won. Always STOP_ALL: essentials' !cointoss must not also flip."""
         home = self._home_team_name()
         team = str(player.team)
         if team == "blue":
             channel.reply(f"^3Only the home team (^7{home}^3) can flip the coin.")
-            return
+            return STOP_ALL
         if team != "red":
             channel.reply(f"^3Someone on ^7{home}^3 must flip the coin.")
-            return
+            return STOP_ALL
 
         call = msg[1].lower() if len(msg) > 1 else ""
         if call not in COIN_CALLS:
             cmd = self._coin_command(msg)
             channel.reply(f"^7{home}^3: call it first - ^5{cmd} heads ^3or ^5{cmd} tails^3.")
-            return
+            return STOP_ALL
 
         result = "heads" if randint(0, 1) else "tails"
         outcome = "^2won^7" if result == call else "^1lost^7"
@@ -1058,413 +563,85 @@ class quakepub(iouonegirlPlugin):
         channel.reply(f"^7{_text(player.name)}^3 called ^5{call.upper()}^3 for ^7{home}^3. "
                       f"The coin is: ^5{result.upper()}^3.")
         channel.reply(f"^7{home} {outcome} ^3the call.")
-
-    def cmd_switch(self, player, msg, channel):
-        """Switches the teams of the two players."""
-        if len(msg) < 3:
-            return USAGE
-
-        player1 = self.find_by_name_or_id(player, msg[1])
-        if not player1:
-            return STOP_EVENT
-
-        player2 = self.find_by_name_or_id(player, msg[2])
-        if not player2:
-            return STOP_EVENT
-
-        # COMPAT: Game.switch (minqlxtended) / Plugin.switch (minqlx) raise ValueError
-        # (e.g. both players on the same team), so reply instead of letting the dispatcher
-        # swallow it silently.
-        try:
-            self._game_action("switch", player1, player2)
-        except ValueError as e:
-            channel.reply("^1{}".format(e))
-            return STOP_EVENT
-
-    def cmd_red(self, player, msg, channel):
-        """Moves a player to the red team."""
-        if len(msg) < 2:
-            return USAGE
-
-        target_player = self.find_by_name_or_id(player, msg[1])
-        if not target_player:
-            return STOP_EVENT
-
-        target_player.put("red")
-
-    def cmd_blue(self, player, msg, channel):
-        """Moves a player to the blue team."""
-        if len(msg) < 2:
-            return USAGE
-
-        target_player = self.find_by_name_or_id(player, msg[1])
-        if not target_player:
-            return STOP_EVENT
-
-        target_player.put("blue")
-
-    def cmd_spectate(self, player, msg, channel):
-        """Moves a player to the spectator team."""
-        if len(msg) < 2:
-            return USAGE
-
-        target_player = self.find_by_name_or_id(player, msg[1])
-        if not target_player:
-            return STOP_EVENT
-
-        target_player.put("spectator")
-
-    def cmd_free(self, player, msg, channel):
-        """Moves a player to the free team."""
-        if len(msg) < 2:
-            return USAGE
-
-        target_player = self.find_by_name_or_id(player, msg[1])
-        if not target_player:
-            return STOP_EVENT
-
-        target_player.put("free")
-
-    def cmd_addmod(self, player, msg, channel):
-        """Give a player mod status."""
-        if len(msg) < 2:
-            return USAGE
-
-        target_player = self.find_by_name_or_id(player, msg[1])
-        if not target_player:
-            return STOP_EVENT
-
-        target_player.addmod()
-
-    def cmd_addadmin(self, player, msg, channel):
-        """Give a player admin status."""
-        if len(msg) < 2:
-            return USAGE
-
-        target_player = self.find_by_name_or_id(player, msg[1])
-        if not target_player:
-            return STOP_EVENT
-
-        target_player.addadmin()
-
-    def cmd_demote(self, player, msg, channel):
-        """Remove admin status from someone."""
-        if len(msg) < 2:
-            return USAGE
-
-        target_player = self.find_by_name_or_id(player, msg[1])
-        if not target_player:
-            return STOP_EVENT
-
-        target_player.demote()
-
-    def cmd_mute(self, player, msg, channel):
-        """Mute a player."""
-        if len(msg) < 2:
-            return USAGE
-
-        target_player = self.find_by_name_or_id(player, msg[1])
-        if not target_player:
-            return STOP_EVENT
-
-        if target_player == player:
-            channel.reply("I refuse.")
-        else:
-            self.after_command(lambda: target_player.mute())
-
-    def cmd_unmute(self, player, msg, channel):
-        """Unmute a player."""
-        if len(msg) < 2:
-            return USAGE
-
-        target_player = self.find_by_name_or_id(player, msg[1])
-        if not target_player:
-            return STOP_EVENT
-
-        target_player.unmute()
-
-    def cmd_lock(self, player, msg, channel):
-        """Lock a team."""
-        if len(msg) > 1:
-            if msg[1][0].lower() == "s":
-                self.after_command(lambda: self._game_action("lock", "spectator"))
-            elif msg[1][0].lower() == "r":
-                self.after_command(lambda: self._game_action("lock", "red"))
-            elif msg[1][0].lower() == "b":
-                self.after_command(lambda: self._game_action("lock", "blue"))
-            else:
-                player.tell("Invalid team.")
-                return STOP_ALL
-        else:
-            self.after_command(lambda: self._game_action("lock"))
-
-    def cmd_unlock(self, player, msg, channel):
-        """Unlock a team."""
-        if len(msg) > 1:
-            if msg[1][0].lower() == "s":
-                self.after_command(lambda: self._game_action("unlock", "spectator"))
-            elif msg[1][0].lower() == "r":
-                self.after_command(lambda: self._game_action("unlock", "red"))
-            elif msg[1][0].lower() == "b":
-                self.after_command(lambda: self._game_action("unlock", "blue"))
-            else:
-                player.tell("Invalid team.")
-                return STOP_ALL
-        else:
-            self.after_command(lambda: self._game_action("unlock"))
-
-    def cmd_allready(self, player, msg, channel):
-        """Forces all players to ready up."""
-        if self.game.state == "warmup":
-            self._game_action("allready")
-        else:
-            channel.reply("But the game's already in progress, you silly goose!")
-
-    def cmd_abort(self, player, msg, channel):
-        """Forces a game in progress to go back to warmup."""
-        if self.game.state != "warmup":
-            self._game_action("abort")
-        else:
-            channel.reply("But the game isn't even on, you doofus!")
-
-    def cmd_help(self, player, msg, channel):
-        player.tell("minqlx: ^6{}^7 - Plugins: ^6{}".format(
-            getattr(ql, "__version__", "unknown"), getattr(ql, "__plugins_version__", "unknown")))
-        player.tell("See ^6github.com/MinoMino/minqlx^7 for more info about the mod and its commands.")
         return STOP_ALL
 
-    def cmd_db(self, player, msg, channel):
-        """Prints the value of a key in the database."""
-        if len(msg) < 2:
-            return USAGE
+    # ---- !mappool and map-vote enforcement ---------------------------------------------------
 
-        try:
-            if msg[1] not in self.db:
-                channel.reply("The key is not present in the database.")
-            else:
-                t = self.db.type(msg[1])
-                if t == "string":
-                    out = self.db[msg[1]]
-                elif t == "list":
-                    out = str(self.db.lrange(msg[1], 0, -1))
-                elif t == "set":
-                    out = str(self.db.smembers(msg[1]))
-                elif t == "zset":
-                    out = str(self.db.zrange(msg[1], 0, -1, withscores=True))
-                else:
-                    out = str(self.db.hgetall(msg[1]))
-
-                channel.reply(out)
-        except Exception as e:
-            channel.reply("^1{}^7: {}".format(e.__class__.__name__, e))
-            raise
-
-    def cmd_seen(self, player, msg, channel):
-        """Responds with the last time a player was seen on the server."""
-        if len(msg) < 2:
-            return USAGE
-
-        try:
-            steam_id = int(msg[1])
-            if steam_id < 64:
-                channel.reply("Invalid SteamID64.")
-                return
-        except ValueError:
-            channel.reply("Unintelligible SteamID64.")
-            return
-
-        p = self.player(steam_id)
-        if p:
-            channel.reply("That would be {}^7, who is currently on this very server!".format(p))
-            return
-
-        key = "minqlx:players:{}:last_seen".format(steam_id)
-        name = "that player" if steam_id != ql.owner() else "my ^6master^7"
-        if key in self.db:
-            then = datetime.datetime.strptime(self.db[key], DATETIME_FORMAT)
-            td = datetime.datetime.now() - then
-            r = re.match(r'((?P<d>.*) days*, )?(?P<h>..?):(?P<m>..?):.+', str(td))
-            if r.group("d"):
-                channel.reply("^7I saw {} ^6{}^7 day(s), ^6{}^7 hour(s) and ^6{}^7 minute(s) ago."
-                              .format(name, r.group("d"), r.group("h"), r.group("m")))
-            else:
-                channel.reply("^7I saw {} ^6{}^7 hour(s) and ^6{}^7 minute(s) ago."
-                              .format(name, r.group("h"), r.group("m")))
-        else:
-            channel.reply("^7I have never seen {} before.".format(name))
-
-    def cmd_time(self, player, msg, channel):
-        """Responds with the current time."""
-        tz_offset = time.timezone if (time.localtime().tm_isdst == 0) else time.altzone
-        tz_offset = tz_offset // 60 // 60 * -1
-        tz = datetime.timezone(offset=datetime.timedelta(hours=tz_offset))
-        now = datetime.datetime.now(tz)
-
-        if len(msg) > 1:
-            try:
-                tz_offset = int(msg[1])
-                tz = datetime.timezone(offset=datetime.timedelta(hours=tz_offset))
-                now = datetime.datetime.now(tz)
-            except ValueError:
-                self.after_command(lambda: channel.reply("Unintelligible time zone offset."))
-                return
-
-        if tz_offset > 0:
-            self.after_command(lambda: channel.reply("The current time is: ^6{} UTC+{}"
-                                                     .format(now.strftime(TIME_FORMAT), tz_offset)))
-        elif tz_offset < 0:
-            self.after_command(lambda: channel.reply("The current time is: ^6{} UTC{}"
-                                                     .format(now.strftime(TIME_FORMAT), tz_offset)))
-        else:
-            self.after_command(lambda: channel.reply("The current time is: ^6{} UTC"
-                                                     .format(now.strftime(TIME_FORMAT))))
-
-    def cmd_teamsize(self, player, msg, channel):
-        """Calls a teamsize vote and passes it immediately."""
-        if len(msg) < 2:
-            return USAGE
-
-        try:
-            n = int(msg[1])
-        except ValueError:
-            channel.reply("^7Unintelligible size.")
-            return
-
-        self.game.teamsize = n
-        self.msg("The teamsize has been set to ^6{}^7 by {}.".format(n, player))
-        return STOP_ALL
-
-    def cmd_rcon(self, player, msg, channel):
-        """Sends an rcon command to the server."""
-        if len(msg) < 2:
-            return USAGE
-
-        with ql.redirect_print(channel):
-            ql.console_command(" ".join(msg[1:]))
+    def _pool_factories(self):
+        """{map: [every listed factory]} from the live sv_mapPoolFile, or None if unreadable."""
+        pool = self._parse_map_pool()
+        return self._cached_pool_factories if pool is not None else None
 
     def cmd_mappool(self, player, msg, channel):
-        if not self.mappool or not self.get_cvar("qlx_enforceMappool", bool):
+        """Lists the enforced map pool (essentials' !mappool, read live)."""
+        pool = self._pool_factories()
+        if not pool or not self._enforce_mappool_enabled():
             player.tell("No map pool is being enforced. You are free to vote any map.")
         else:
-            self.tell_mappool(player)
-
+            self.tell_mappool(player, pool)
         return STOP_ALL
 
-    # ---- myessentials helpers --------------------------------------------------------------
-
-    def update_player(self, player):
-        """Updates the list of recent names and IPs used by the player,
-        and adds entries to the player list and IP entries.
-
-        """
-        base_key = "minqlx:players:" + str(player.steam_id)
-        db = self.db.pipeline()
-
-        # Add to IP set and make IP entry.
-        if player.ip:
-            db.sadd("minqlx:ips", player.ip)
-            db.sadd("minqlx:ips:" + player.ip, player.steam_id)
-            db.sadd(base_key + ":ips", player.ip)
-
-        # Make or update player entry.
-        if base_key not in self.db:
-            db.lpush(base_key, player.name)
-            db.sadd("minqlx:players", player.steam_id)
-        else:
-            names = [self.clean_text(n) for n in self.db.lrange(base_key, 0, -1)]
-            if player.clean_name not in names:
-                db.lpush(base_key, player.name)
-                db.ltrim(base_key, 0, 19)
-
-        db.execute()
-
-    def update_seen_player(self, player):
-        key = "minqlx:players:" + str(player.steam_id) + ":last_seen"
-        self.db[key] = datetime.datetime.now().strftime(DATETIME_FORMAT)
-
-    @ql.delay(29)
-    def force(self, require, vote_id):
-        if self.last_vote != vote_id:
-            # This is not the vote we should be resolving.
-            return
-
-        votes = self.current_vote_count()
-        if self.is_vote_active() and votes and votes[0] > votes[1]:
-            if require:
-                teams = self.teams()
-                players = teams["red"] + teams["blue"] + teams["free"]
-                if sum(votes) / len(players) < require:
-                    return
-            ql.force_vote(True)
-
-    def load_mappool(self):
-        """The qlx_enforceMappool pool, read once at load: fs_homepath/baseq3/<sv_mappoolfile>,
-        else fs_basepath/baseq3/<sv_mappoolfile>. None when unset or not found."""
-        pool_file = self._cvar("sv_mappoolfile", str, "")
-        if not pool_file:
-            return None
-        for root_cvar in ("fs_homepath", "fs_basepath"):
-            root = self._cvar(root_cvar, str, "")
-            if not root:
-                continue
-            path = os.path.join(root, "baseq3", pool_file)
-            if os.path.isfile(path):
-                return self.parse_mappool(path)
-        return None
-
-    def parse_mappool(self, path):
-        """Read and parse the map pool file into a dictionary.
-
-        Structure as follows:
-        {'campgrounds': ['ca', 'ffa'], 'overkill': ['ca']}
-
-        """
-        mappool = {}
-        try:
-            with open(path, "r") as f:
-                lines = f.readlines()
-        except Exception:
-            ql.log_exception()
-            return None
-
-        for line in lines:
-            li = line.lstrip()
-            # Ignore commented lines.
-            if not li.startswith("#") and "|" in li:
-                key, value = line.split('|', 1)
-                # Maps are case-insensitive, but not factories.
-                key = key.lower()
-
-                if key in mappool:
-                    mappool[key].append(value.strip())
-                else:
-                    mappool[key] = [value.strip()]
-
-        return mappool
-
-    def tell_mappool(self, player, indent=0):
+    def tell_mappool(self, player, pool, indent=0):
         out = ""
-        for m in self.mappool:
+        for m in pool:
             out += ("{0}Map: {1:25} Factories: {2}\n"
-                    .format(" " * indent, m, ", ".join(val for val in self.mappool[m])))
+                    .format(" " * indent, m, ", ".join(pool[m])))
         player.tell(out.rstrip("\n"))
 
-    @ql.delay(0.1)
-    def after_command(self, func):
-        func()
+    def handle_vote_called(self, caller, vote, args):
+        # 1) qlx_enforceMappool: reject a map / factory outside the pool.
+        if self._enforce_vote_mappool(caller, vote, args) == STOP_ALL:
+            return STOP_ALL
+        # 2) mymaps: reissue a factory-less map vote with the resolved factory. Returns STOP_ALL
+        #    when the original attempt was replaced, None when the vote is left alone (and then
+        #    goes on to essentials / myessentials as usual).
+        return self._rewrite_map_vote(caller, vote, args)
+
+    def _enforce_vote_mappool(self, caller, vote, args):
+        """essentials' map-pool vote check against the live pool. Map votes only; a pool that
+        cannot be read is not enforced (as in essentials). Explicit factories are matched
+        case-insensitively; an omitted factory is left to the rewrite or to QL."""
+        if vote.strip().lower() != "map" or not self._enforce_mappool_enabled():
+            return
+        pool = self._pool_factories()
+        if not pool:
+            return
+        parts = args.split()
+        if parts and parts[0].lower() == "map":
+            parts = parts[1:]  # tolerate a redundant keyword, like the rewrite does
+        prefix = self._read_cvar("qlx_commandPrefix", "!") or "!"
+        if not parts:
+            if caller:
+                caller.tell("Available maps and factories:")
+                self.tell_mappool(caller, pool, indent=2)
+            return STOP_ALL
+
+        allowed = pool.get(parts[0].lower())
+        if not allowed:
+            if caller:
+                caller.tell("This map is not allowed. Use {}mappool to see available options.".format(_text(prefix)))
+            return STOP_ALL
+        factory = parts[1] if len(parts) > 1 else None
+        if factory and factory.lower() not in (f.lower() for f in allowed):
+            if caller:
+                caller.tell("This factory is not allowed on that map. Use {}mappool to see available options."
+                            .format(_text(prefix)))
+            return STOP_ALL
+
 
     # ============================================================================================
     #                    mymaps: !map factory resolution and map-vote rewriting
     # ============================================================================================
 
     def cmd_map(self, player, msg, channel):
-        """Changes the map, resolving a missing factory from the map pool (qlx_mymaps_enable)."""
+        """Changes the map, resolving a missing factory from the map pool (qlx_mymaps_enable).
+        Every path ends in STOP_ALL, usage errors included, so essentials' !map never also runs."""
         if len(msg) < 2:
-            return USAGE
+            return self._reply_usage(msg, channel, MAP_USAGE)
 
         map_name = msg[1].strip()
         if not map_name:
-            return USAGE
+            return self._reply_usage(msg, channel, MAP_USAGE)
 
         explicit_factory = msg[2].strip() if len(msg) > 2 and msg[2].strip() else None
 
