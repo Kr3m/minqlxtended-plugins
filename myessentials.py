@@ -59,7 +59,7 @@ except:
         minqlxtended.CHAT_CHANNEL.reply("^1iouonegirl abstract plugin download failed^7: {}".format(e))
         raise
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 
 class myessentials(iouonegirlPlugin):
     database = minqlxtended.database.Redis
@@ -532,9 +532,12 @@ class myessentials(iouonegirlPlugin):
             return
 
         result = "heads" if randint(0, 1) else "tails"
-        outcome = "^2won" if result == call else "^1lost"
+        outcome = "^2won^7" if result == call else "^1lost^7"
+        # Two short replies: one long line was wrapped by the chat output, and the HUD drew the
+        # injected newline as a missing-glyph box right before "the call.".
         channel.reply(f"^7{_text(player.name)}^3 called ^5{call.upper()}^3 for ^7{home}^3. "
-                      f"The coin is: ^5{result.upper()}^3 - ^7{home} {outcome}^3 the call.")
+                      f"The coin is: ^5{result.upper()}^3.")
+        channel.reply(f"^7{home} {outcome} ^3the call.")
 
     def cmd_switch(self, player, msg, channel):
         """Switches the teams of the two players."""
