@@ -2,7 +2,7 @@
 
 A flat collection of Quake Live server plugins for minqlxtended / minqlx. Each
 `*.py` file in the repository root is one plugin. Load a plugin by adding its name to
-`qlx_plugins`, e.g. `set qlx_plugins "plugin_manager, essentials, mverify"`.
+`qlx_plugins`, e.g. `set qlx_plugins "plugin_manager, quakepub"`.
 
 Per-plugin documentation lives in [`docs/`](docs/) (and `discord_ql_mover.md` for the Discord mover).
 
@@ -118,21 +118,63 @@ minqlxtended and the `requests` package.
 
 ---
 
-## myessentials.py — home-team `!cointoss`
+## quakepub.py — tournament essentials (replaces myessentials, mymaps and mverify)
+
+`VERSION = "1.1.0"`. quakepub is one plugin that does the work of four:
+
+| Replaces | What quakepub keeps |
+|---|---|
+| `essentials` / `myessentials.py` | Every command, hook, cvar and Redis key, plus `!coinflip` as a second name for the home-team `!cointoss`. |
+| `mymaps.py` | Map-pool-aware `!map` / `!changemap` (priority HIGHEST) and factory rewriting for native `/callvote map` votes. Uses the cvars `qlx_mymaps_enable`, `qlx_mymaps_vote_enable` and `qlx_defaultFactory`. |
+| `mverify.py` | `!mverify` / `!mv`: lists upcoming matches, or verifies a match roster, corrects the teams and sets the team names. Uses the `qlx_mverify_*` cvars and reads Fragdex linked alts. |
+
+Every cvar keeps its old name, and the Redis keys (`minqlx:players:*`, `essentials:sounds_enabled`)
+are unchanged. Server configs, `!seen` history, sound settings and other plugins that read
+`qlx_mverify_redTeamName` all carry over. The behaviour of each command is described in the
+[mverify section](#mverifypy--tournament-match-roster-verification-and-team-correction) above, in
+[`docs/mverify.md`](docs/mverify.md) and in the docstrings of `quakepub.py`.
+
+How the merged pieces fit together:
+
+* `!map` is mymaps' version. With `qlx_mymaps_enable 0` it behaves like stock essentials' `!map`.
+* For every `vote_called`, the myessentials checks run first (team size limits, then the
+  `qlx_enforceMappool` pool). Next comes mymaps' map-vote rewrite. Auto-pass (`qlx_votepass`) is
+  armed only for the vote that actually starts: the reissued vote when a rewrite happened.
+* `!cointoss` names the home team from `qlx_mverify_redTeamName`, which quakepub's own `!mv` writes.
+
+**Runtimes.** quakepub imports `minqlxtended` when it's installed and falls back to classic
+`minqlx`. Game actions such as shuffle, pause, switch and slap use `Game` when it has them, and
+otherwise the classic `Plugin` wrappers. Cvar reads that need a default work with classic minqlx's
+`get_cvar`, which takes no default argument. The `iouonegirl.py` superclass must match the
+runtime. minqlxtended servers need this repo's `iouonegirl.py`. On classic minqlx, upstream's copy
+is downloaded automatically if it's missing.
+
+**Switching a server to quakepub:**
+
+1. Copy `quakepub.py` into the plugins folder, next to `iouonegirl.py`.
+2. In `qlx_plugins`, replace `myessentials` (or `essentials`), `mymaps` and `mverify` with
+   `quakepub`. For example, `set qlx_plugins "plugin_manager, quakepub, ..."`. Keep `fragdex`
+   loaded if you use linked alts.
+3. Restart the server. To switch without a restart, run `!load quakepub` as the owner.
+   About 3 seconds after loading, quakepub unloads `essentials`, `myessentials`, `mymaps` and
+   `mverify` if any of them is still loaded, so no command is ever answered twice.
+
+To go back, put the old plugin names in `qlx_plugins` and remove `quakepub`.
 
 | Command | Permission | Description |
 |---|---|---|
-| `!cointoss heads` / `!cointoss tails` | 1 | Flip a coin for the home team. |
+| `!cointoss heads\|tails` / `!coinflip heads\|tails` | 1 | Flip a coin for the home team. Both names behave the same way. |
 
 The home team is the Red team, which is team1 in `!mverify`. Its display name comes from
-`qlx_mverify_redTeamName`, then from the loaded mverify plugin's `red_team_name`. It falls back to
-**"Red Team"** when `!mv` hasn't run or the match had no name.
+`qlx_mverify_redTeamName`, then from quakepub's own `red_team_name` (set by `!mv`), then from a
+still-loaded mverify plugin. It falls back to **"Red Team"** when `!mv` hasn't run or the match
+had no name.
 
 | Caller | Result |
 |---|---|
 | On Blue, with any arguments | No flip. Reply: `Only the home team (<home>) can flip the coin.` |
 | Not on Red (spectator, free, or an admin who isn't playing) | No flip. Reply: `Someone on <home> must flip the coin.` |
-| On Red, with no argument or an argument other than heads/tails | No flip. Asks them to choose `!cointoss heads` or `!cointoss tails`. |
-| On Red, with `heads` or `tails` (any case) | Flips and announces the call, the result, and whether `<home>` won or lost the call. |
+| On Red, with no argument or an argument other than heads/tails | No flip. Asks them to choose heads or tails, using the command name they typed (`!coinflip heads` or `!coinflip tails` after `!coinflip`). |
+| On Red, with `heads` or `tails` (any case) | Flips and announces, in two short lines, the call and the result, then whether `<home>` won or lost the call. |
 
 The home team name and the caller's name go through a chat-safe helper that turns `%` into `％`.

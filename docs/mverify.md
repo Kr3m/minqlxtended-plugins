@@ -1,5 +1,7 @@
 # mverify — tournament match roster verification and team correction
 
+> **quakepub.py 1.1.0 includes mverify.** Everything on this page also applies to quakepub's `!mverify` / `!mv`, with the same cvars and output. On servers running quakepub, don't load `mverify` as well; quakepub unloads it.
+
 `mverify.py` checks the players on Red and Blue against a tournament match roster. It moves
 misplaced rostered players to their assigned colour and writes the team names to
 `cg_redTeamName` / `cg_blueTeamName`.
@@ -31,7 +33,7 @@ misplaced rostered players to their assigned colour and writes the team names to
 | `qlx_mverify_enable` | `1` | `0` makes `!mverify` reply "disabled" and send no HTTP requests. |
 | `qlx_mverify_apiUrl` | `""` | Site base URL. `kr3m.one`, `https://kr3m.one/` and `https://kr3m.one/api/v1/match` all normalize to `https://kr3m.one`. An empty value means not configured. |
 | `qlx_mverify_timeout` | `5` | HTTP timeout in seconds, clamped to 1–30. It also applies to Fragdex lookups. |
-| `qlx_mverify_redTeamName` | `""` | Written by mverify on every successful fetch: `team1_name` (home / Red). Read by myessentials' `!cointoss`. |
+| `qlx_mverify_redTeamName` | `""` | Written by mverify on every successful fetch: `team1_name` (home / Red). Read by `!cointoss` / `!coinflip` in quakepub (and `!cointoss` in myessentials). |
 | `qlx_mverify_blueTeamName` | `""` | Written by mverify on every successful fetch: `team2_name` (away / Blue). |
 | `qlx_fragdexUrl` / `qlx_fragdexKey` | owned by `fragdex.py` | mverify reads these but never sets them. If either is unset or invalid, the check is roster-only, and a one-time warning is logged. |
 
@@ -136,7 +138,7 @@ plugins:
 A match whose payload has no names clears them to `""`. A failed fetch leaves the previous match's
 names in place. Consumers should treat `""` as "unknown" and use their own default.
 
-**Consumer: myessentials `!cointoss`.** Only a player on Red (the home team) can flip, and they
+**Consumer: quakepub `!cointoss` / `!coinflip` (also myessentials `!cointoss`).** Only a player on Red (the home team) can flip, and they
 must call `heads` or `tails`. The home team is named from `qlx_mverify_redTeamName`, falling back
 to "Red Team":
 
